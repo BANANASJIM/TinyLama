@@ -1,0 +1,41 @@
+BasedOnStyle: LLVM
+IndentWidth: 4
+ColumnLimit: 120
+TabWidth: 4
+UseTab: Never
+
+# 可读性：不压缩代码
+AllowShortBlocksOnASingleLine: Empty
+AllowShortFunctionsOnASingleLine: Empty
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+AllowShortCaseLabelsOnASingleLine: false
+
+# 大括号风格
+BreakBeforeBraces: Attach
+Cpp11BracedListStyle: true
+
+# 指针和引用
+PointerAlignment: Left
+ReferenceAlignment: Left
+
+# 空格
+SpaceAfterCStyleCast: false
+SpaceBeforeParens: ControlStatements
+SpaceInEmptyBlock: false
+SpacesInAngles: Never
+
+# 对齐
+AlignAfterOpenBracket: Align
+AlignOperands: Align
+AlignTrailingComments: true
+
+# 换行
+BreakConstructorInitializers: BeforeComma
+PackConstructorInitializers: NextLine
+BinPackArguments: false
+BinPackParameters: false
+
+# include 排序
+SortIncludes: CaseSensitive
+IncludeBlocks: Regroup

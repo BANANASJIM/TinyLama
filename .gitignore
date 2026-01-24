@@ -1,0 +1,42 @@
+# Build
+build/
+cmake-build-*/
+*.o
+*.a
+*.so
+*.exe
+
+# IDE
+.idea/
+.vscode/
+.cache/
+*.swp
+*~
+compile_commands.json
+
+# Slang output
+*.spv
+*.ptx
+*.dxil
+
+# Models (too large)
+*.gguf
+*.bin
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Claude
+.claude/
+
+# Research notes (personal)
+research/
+
+# OpenSpec
+openspec/
+AGENTS.md
+
+# Project docs (local only)
+MILESTONES.md
+CLAUDE.md
