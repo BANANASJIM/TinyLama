@@ -5,8 +5,11 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-add_executable(tinylama src/main.cpp)
+find_package(Vulkan REQUIRED)
+
+add_executable(tinylama src/main.cpp src/vk_backend.cpp)
 target_include_directories(tinylama PRIVATE src)
+target_link_libraries(tinylama PRIVATE Vulkan::Vulkan)
 
 target_compile_options(tinylama PRIVATE
     -Wall -Wextra -Wpedantic

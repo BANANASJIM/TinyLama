@@ -11,14 +11,14 @@
 namespace tinylama {
 
 class Tokenizer {
-    std::vector<std::string> vocab_;
-    std::unordered_map<std::string, int> token_to_id_;
-    std::vector<float> scores_;
-    int bos_id_ = -1;
-    int eos_id_ = -1;
+    std::vector<std::string> m_vocab;
+    std::unordered_map<std::string, int> m_token_to_id;
+    std::vector<float> m_scores;
+    int m_bos_id = -1;
+    int m_eos_id = -1;
 
     float get_score(size_t id) const {
-        return id < scores_.size() ? scores_[id] : -1e9f;
+        return id < m_scores.size() ? m_scores[id] : -1e9f;
     }
 
 public:
@@ -26,27 +26,27 @@ public:
         Tokenizer tok;
 
         if (auto v = gguf.get_meta<std::vector<std::string>>("tokenizer.ggml.tokens"))
-            tok.vocab_ = std::move(*v);
+            tok.m_vocab = std::move(*v);
 
         if (auto v = gguf.get_meta<std::vector<float>>("tokenizer.ggml.scores"))
-            tok.scores_ = std::move(*v);
+            tok.m_scores = std::move(*v);
 
         if (auto v = gguf.get_u32("tokenizer.ggml.bos_token_id"))
-            tok.bos_id_ = static_cast<int>(*v);
+            tok.m_bos_id = static_cast<int>(*v);
 
         if (auto v = gguf.get_u32("tokenizer.ggml.eos_token_id"))
-            tok.eos_id_ = static_cast<int>(*v);
+            tok.m_eos_id = static_cast<int>(*v);
 
-        for (size_t i = 0; i < tok.vocab_.size(); ++i)
-            tok.token_to_id_[tok.vocab_[i]] = static_cast<int>(i);
+        for (size_t i = 0; i < tok.m_vocab.size(); ++i)
+            tok.m_token_to_id[tok.m_vocab[i]] = static_cast<int>(i);
 
         return tok;
     }
 
     std::vector<int> encode(std::string_view text, bool add_bos = true) {
         std::vector<int> ids;
-        if (add_bos && bos_id_ >= 0)
-            ids.push_back(bos_id_);
+        if (add_bos && m_bos_id >= 0)
+            ids.push_back(m_bos_id);
 
         if (text.empty())
             return ids;
@@ -55,7 +55,7 @@ public:
         for (char c : text) {
             auto byte = static_cast<unsigned char>(c);
             std::string s(1, c);
-            if (token_to_id_.contains(s)) {
+            if (m_token_to_id.contains(s)) {
                 tokens.push_back(std::move(s));
             } else {
                 tokens.push_back(std::format("<0x{:02X}>", byte));
@@ -68,7 +68,7 @@ public:
 
             for (size_t i = 0; i + 1 < tokens.size(); ++i) {
                 std::string merged = tokens[i] + tokens[i + 1];
-                if (auto it = token_to_id_.find(merged); it != token_to_id_.end()) {
+                if (auto it = m_token_to_id.find(merged); it != m_token_to_id.end()) {
                     float score = get_score(static_cast<size_t>(it->second));
                     if (score > best_score) {
                         best_score = score;
@@ -85,7 +85,7 @@ public:
         }
 
         for (const auto& tok : tokens) {
-            if (auto it = token_to_id_.find(tok); it != token_to_id_.end())
+            if (auto it = m_token_to_id.find(tok); it != m_token_to_id.end())
                 ids.push_back(it->second);
         }
 
@@ -96,13 +96,13 @@ public:
         std::string result;
 
         for (int id : ids) {
-            if (id == bos_id_ || id == eos_id_)
+            if (id == m_bos_id || id == m_eos_id)
                 continue;
 
-            if (id < 0 || static_cast<size_t>(id) >= vocab_.size())
+            if (id < 0 || static_cast<size_t>(id) >= m_vocab.size())
                 continue;
 
-            const std::string& tok = vocab_[static_cast<size_t>(id)];
+            const std::string& tok = m_vocab[static_cast<size_t>(id)];
 
             if (tok.size() == 6 && tok.starts_with("<0x") && tok.ends_with(">")) {
                 unsigned char byte = 0;
@@ -117,9 +117,9 @@ public:
         return result;
     }
 
-    int bos_id() const { return bos_id_; }
-    int eos_id() const { return eos_id_; }
-    size_t vocab_size() const { return vocab_.size(); }
+    int bos_id() const { return m_bos_id; }
+    int eos_id() const { return m_eos_id; }
+    size_t vocab_size() const { return m_vocab.size(); }
 };
 
 } // namespace tinylama

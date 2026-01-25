@@ -59,33 +59,33 @@ enum class TensorType : uint32_t {
 };
 
 struct MappedFile {
-    void* data = nullptr;
-    size_t size = 0;
+    void* m_data = nullptr;
+    size_t m_size = 0;
 
     MappedFile() = default;
     MappedFile(const MappedFile&) = delete;
     MappedFile& operator=(const MappedFile&) = delete;
 
-    MappedFile(MappedFile&& other) noexcept : data(other.data), size(other.size) {
-        other.data = nullptr;
-        other.size = 0;
+    MappedFile(MappedFile&& other) noexcept : m_data(other.m_data), m_size(other.m_size) {
+        other.m_data = nullptr;
+        other.m_size = 0;
     }
 
     MappedFile& operator=(MappedFile&& other) noexcept {
         if (this != &other) {
-            if (data)
-                munmap(data, size);
-            data = other.data;
-            size = other.size;
-            other.data = nullptr;
-            other.size = 0;
+            if (m_data)
+                munmap(m_data, m_size);
+            m_data = other.m_data;
+            m_size = other.m_size;
+            other.m_data = nullptr;
+            other.m_size = 0;
         }
         return *this;
     }
 
     ~MappedFile() {
-        if (data)
-            munmap(data, size);
+        if (m_data)
+            munmap(m_data, m_size);
     }
 
     static Result<MappedFile> open(const char* path) {
@@ -107,25 +107,25 @@ struct MappedFile {
             return err("Failed to mmap file");
 
         MappedFile mf;
-        mf.data = ptr;
-        mf.size = file_size;
+        mf.m_data = ptr;
+        mf.m_size = file_size;
         return mf;
     }
 
     std::span<const std::byte> span() const {
-        return {reinterpret_cast<const std::byte*>(data), size};
+        return {reinterpret_cast<const std::byte*>(m_data), m_size};
     }
 };
 
 class Reader {
-    std::span<const std::byte> data_;
-    size_t offset_ = 0;
+    std::span<const std::byte> m_data;
+    size_t m_offset = 0;
 
 public:
-    explicit Reader(std::span<const std::byte> data) : data_(data) {}
+    explicit Reader(std::span<const std::byte> data) : m_data(data) {}
 
-    size_t offset() const { return offset_; }
-    size_t remaining() const { return data_.size() - offset_; }
+    size_t offset() const { return m_offset; }
+    size_t remaining() const { return m_data.size() - m_offset; }
 
     template <typename T>
     Result<T> read() {
@@ -133,8 +133,8 @@ public:
             return err("Unexpected EOF");
 
         T value;
-        std::memcpy(&value, data_.data() + offset_, sizeof(T));
-        offset_ += sizeof(T);
+        std::memcpy(&value, m_data.data() + m_offset, sizeof(T));
+        m_offset += sizeof(T);
         return value;
     }
 
@@ -146,15 +146,15 @@ public:
         if (remaining() < *len)
             return err("String truncated");
 
-        std::string s(reinterpret_cast<const char*>(data_.data() + offset_), *len);
-        offset_ += *len;
+        std::string s(reinterpret_cast<const char*>(m_data.data() + m_offset), *len);
+        m_offset += *len;
         return s;
     }
 
-    void skip(size_t n) { offset_ += n; }
+    void skip(size_t n) { m_offset += n; }
 
     void align_to(size_t alignment) {
-        offset_ = (offset_ + alignment - 1) & ~(alignment - 1);
+        m_offset = (m_offset + alignment - 1) & ~(alignment - 1);
     }
 };
 
@@ -172,14 +172,14 @@ using MetaValue = std::variant<
     std::vector<std::string>, std::vector<float>, std::vector<int32_t>>;
 
 class GGUFFile {
-    MappedFile file_;
-    uint32_t version_ = 0;
-    uint64_t tensor_count_ = 0;
-    uint64_t metadata_count_ = 0;
-    size_t tensor_data_offset_ = 0;
+    MappedFile m_file;
+    uint32_t m_version = 0;
+    uint64_t m_tensor_count = 0;
+    uint64_t m_metadata_count = 0;
+    size_t m_tensor_data_offset = 0;
 
-    std::unordered_map<std::string, MetaValue> metadata_;
-    std::unordered_map<std::string, TensorInfo> tensors_;
+    std::unordered_map<std::string, MetaValue> m_metadata;
+    std::unordered_map<std::string, TensorInfo> m_tensors;
 
 public:
     static Result<GGUFFile> open(const char* path) {
@@ -203,10 +203,10 @@ public:
             return err("Failed to read header");
 
         GGUFFile gguf;
-        gguf.file_ = std::move(*file);
-        gguf.version_ = *version;
-        gguf.tensor_count_ = *tensor_count;
-        gguf.metadata_count_ = *metadata_count;
+        gguf.m_file = std::move(*file);
+        gguf.m_version = *version;
+        gguf.m_tensor_count = *tensor_count;
+        gguf.m_metadata_count = *metadata_count;
 
         if (auto res = gguf.parse_metadata(r); !res)
             return std::unexpected(res.error());
@@ -215,15 +215,15 @@ public:
             return std::unexpected(res.error());
 
         r.align_to(GGUF_DEFAULT_ALIGNMENT);
-        gguf.tensor_data_offset_ = r.offset();
+        gguf.m_tensor_data_offset = r.offset();
 
         return gguf;
     }
 
     template <typename T>
     std::optional<T> get_meta(std::string_view key) const {
-        auto it = metadata_.find(std::string(key));
-        if (it == metadata_.end())
+        auto it = m_metadata.find(std::string(key));
+        if (it == m_metadata.end())
             return std::nullopt;
         if (auto* p = std::get_if<T>(&it->second))
             return *p;
@@ -239,18 +239,18 @@ public:
     }
 
     const TensorInfo* get_tensor(std::string_view name) const {
-        auto it = tensors_.find(std::string(name));
-        return it != tensors_.end() ? &it->second : nullptr;
+        auto it = m_tensors.find(std::string(name));
+        return it != m_tensors.end() ? &it->second : nullptr;
     }
 
     std::span<const std::byte> get_tensor_data(const TensorInfo& info) const {
-        return file_.span().subspan(tensor_data_offset_ + info.offset);
+        return m_file.span().subspan(m_tensor_data_offset + info.offset);
     }
 
     void print_summary() const {
-        std::println("GGUF Version: {}", version_);
-        std::println("Tensor Count: {}", tensor_count_);
-        std::println("Metadata Count: {}", metadata_count_);
+        std::println("GGUF Version: {}", m_version);
+        std::println("Tensor Count: {}", m_tensor_count);
+        std::println("Metadata Count: {}", m_metadata_count);
         if (auto arch = get_string("general.architecture"))
             std::println("Architecture: {}", *arch);
         if (auto name = get_string("general.name"))
@@ -323,7 +323,7 @@ private:
     }
 
     Result<Unit> parse_metadata(Reader& r) {
-        for (uint64_t i = 0; i < metadata_count_; ++i) {
+        for (uint64_t i = 0; i < m_metadata_count; ++i) {
             auto key = r.read_string();
             if (!key)
                 return std::unexpected(key.error());
@@ -336,13 +336,13 @@ private:
             if (!value)
                 return std::unexpected(value.error());
 
-            metadata_[std::move(*key)] = std::move(*value);
+            m_metadata[std::move(*key)] = std::move(*value);
         }
         return Unit{};
     }
 
     Result<Unit> parse_tensors(Reader& r) {
-        for (uint64_t i = 0; i < tensor_count_; ++i) {
+        for (uint64_t i = 0; i < m_tensor_count; ++i) {
             TensorInfo info;
 
             auto name = r.read_string();
@@ -372,7 +372,7 @@ private:
                 return std::unexpected(offset.error());
             info.offset = *offset;
 
-            tensors_[info.name] = std::move(info);
+            m_tensors[info.name] = std::move(info);
         }
         return Unit{};
     }
