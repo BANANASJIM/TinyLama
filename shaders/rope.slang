@@ -1,27 +1,38 @@
+// RoPE: Rotary Position Embedding (neox style, used by LLaMA)
+// Applied independently to each head: pairs x[i] with x[i + head_dim/2]
 [[vk::binding(0)]] RWStructuredBuffer<float> x;
 [[vk::binding(1)]] RWStructuredBuffer<float> y;
-[[vk::binding(2)]] RWStructuredBuffer<uint> params; // [0]=dim, [1]=pos, [2]=base_bits
+
+struct Params { uint dim; uint head_dim; uint pos; float theta; };
+[[vk::push_constant]] Params params;
 
 [numthreads(64, 1, 1)]
 void main(uint3 tid : SV_DispatchThreadID) {
-    uint dim = params[0];
-    uint pos = params[1];
-    float base = asfloat(params[2]);
-    uint half_dim = dim / 2;
+    uint dim = params.dim;
+    uint head_dim = params.head_dim;
+    uint pos = params.pos;
+    float base = params.theta;
     uint i = tid.x;
 
-    if (i >= half_dim) return;
+    if (i >= dim) return;
 
-    // theta = pos * base^(-2i/dim)
-    float freq = pow(base, -float(2 * i) / float(dim));
-    float theta = float(pos) * freq;
-    float cos_t = cos(theta);
-    float sin_t = sin(theta);
+    uint head = i / head_dim;
+    uint idx_in_head = i % head_dim;
+    uint half_head = head_dim / 2;
 
-    float x0 = x[i];
-    float x1 = x[i + half_dim];
+    // Only process first half of each head, it will write both halves
+    if (idx_in_head >= half_head) return;
 
-    // Rotate pair
-    y[i] = x0 * cos_t - x1 * sin_t;
-    y[i + half_dim] = x0 * sin_t + x1 * cos_t;
+    // theta = pos * base^(-2*idx_in_head/head_dim)
+    float freq = pow(base, -float(2 * idx_in_head) / float(head_dim));
+    float angle = float(pos) * freq;
+    float cos_t = cos(angle);
+    float sin_t = sin(angle);
+
+    uint base_idx = head * head_dim + idx_in_head;
+    float x0 = x[base_idx];
+    float x1 = x[base_idx + half_head];
+
+    y[base_idx] = x0 * cos_t - x1 * sin_t;
+    y[base_idx + half_head] = x0 * sin_t + x1 * cos_t;
 }

@@ -1,15 +1,17 @@
 [[vk::binding(0)]] RWStructuredBuffer<float> x;
 [[vk::binding(1)]] RWStructuredBuffer<float> w;
 [[vk::binding(2)]] RWStructuredBuffer<float> y;
-[[vk::binding(3)]] RWStructuredBuffer<uint> params; // [0]=n, [1]=eps_bits
+
+struct Params { uint n; float eps; };
+[[vk::push_constant]] Params params;
 
 static const uint BLOCK_SIZE = 256;
 groupshared float shared[BLOCK_SIZE];
 
 [numthreads(BLOCK_SIZE, 1, 1)]
 void main(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupThreadID) {
-    uint n = params[0];
-    float eps = asfloat(params[1]);
+    uint n = params.n;
+    float eps = params.eps;
     uint lid = gid.x;
 
     // Each thread accumulates sum of squares for strided elements

@@ -8,6 +8,8 @@ namespace tl {
 
 enum class Op {
     MatVec,
+    MatVecQ4_0,
+    MatVecQ6_K,
     Add,
     Mul,
     RmsNorm,
@@ -15,6 +17,11 @@ enum class Op {
     Silu,
     Softmax,
     DequantQ4_0,
+    GetRows,
+    CopyRow,
+    AttnScore,
+    AttnOutput,
+    Argmax,
 };
 
 struct Backend {
@@ -35,10 +42,19 @@ struct Backend {
     virtual Result<void> add(Tensor& out, const Tensor& a, const Tensor& b) = 0;
     virtual Result<void> mul(Tensor& out, const Tensor& a, const Tensor& b) = 0;
     virtual Result<void> rms_norm(Tensor& out, const Tensor& x, const Tensor& weight, float eps) = 0;
-    virtual Result<void> rope(Tensor& out, const Tensor& x, int pos, float theta) = 0;
+    virtual Result<void> rope(Tensor& out, const Tensor& x, int pos, int head_dim, float theta) = 0;
     virtual Result<void> silu(Tensor& out, const Tensor& x) = 0;
     virtual Result<void> softmax(Tensor& out, const Tensor& x) = 0;
     virtual Result<void> dequant_q4_0(Tensor& out, const Tensor& x) = 0;
+
+    // Inference ops
+    virtual Result<void> get_rows(Tensor& out, const Tensor& embd, int row) = 0;
+    virtual Result<void> copy_row(Tensor& dst, const Tensor& src, int pos) = 0;
+    virtual Result<void> attn_score(Tensor& scores, const Tensor& q, const Tensor& k_cache,
+                                    int head, int kv_head, int head_dim, int seq_len) = 0;
+    virtual Result<void> attn_output(Tensor& out, const Tensor& att, const Tensor& v_cache,
+                                     int head, int kv_head, int head_dim, int seq_len) = 0;
+    virtual Result<void> argmax(Tensor& out, const Tensor& x) = 0;
 };
 
 } // namespace tl

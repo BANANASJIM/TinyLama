@@ -55,10 +55,18 @@ struct VulkanBackend : Backend {
     Result<void> add(Tensor& out, const Tensor& a, const Tensor& b) override;
     Result<void> mul(Tensor& out, const Tensor& a, const Tensor& b) override;
     Result<void> rms_norm(Tensor& out, const Tensor& x, const Tensor& weight, float eps) override;
-    Result<void> rope(Tensor& out, const Tensor& x, int pos, float theta) override;
+    Result<void> rope(Tensor& out, const Tensor& x, int pos, int head_dim, float theta) override;
     Result<void> silu(Tensor& out, const Tensor& x) override;
     Result<void> softmax(Tensor& out, const Tensor& x) override;
     Result<void> dequant_q4_0(Tensor& out, const Tensor& x) override;
+
+    Result<void> get_rows(Tensor& out, const Tensor& embd, int row) override;
+    Result<void> copy_row(Tensor& dst, const Tensor& src, int pos) override;
+    Result<void> attn_score(Tensor& scores, const Tensor& q, const Tensor& k_cache,
+                            int head, int kv_head, int head_dim, int seq_len) override;
+    Result<void> attn_output(Tensor& out, const Tensor& att, const Tensor& v_cache,
+                             int head, int kv_head, int head_dim, int seq_len) override;
+    Result<void> argmax(Tensor& out, const Tensor& x) override;
 
     ~VulkanBackend();
     VulkanBackend(VulkanBackend&&) noexcept;
@@ -69,13 +77,14 @@ struct VulkanBackend : Backend {
     Result<VulkanBuffer*> alloc_buffer(size_t size, bool device_local);
     void free_buffer(VulkanBuffer* buf);
     Result<void> upload(VulkanBuffer& dst, const void* src, size_t size);
-    Result<void> download(const VulkanBuffer& src, void* dst, size_t size);
+    Result<void> download(const VulkanBuffer& src, void* dst, size_t size, size_t src_offset = 0);
 
 private:
     VulkanBackend() = default;
     void init_pipelines();
 
     vk::Instance m_instance;
+    VkDebugUtilsMessengerEXT m_debug_messenger = VK_NULL_HANDLE;
     vk::PhysicalDevice m_phys_device;
     vk::Device m_device;
     vk::Queue m_queue;
@@ -89,6 +98,10 @@ private:
     std::unordered_map<Op, Pipeline> m_pipelines;
     std::unordered_map<Op, PipelineLayout> m_layouts;
     DescriptorPool m_desc_pool{};
+
+    vk::Fence m_fence;
+    bool m_recording = false;
+    std::vector<vk::DescriptorSet> m_pending_ds;
 
     Result<uint32_t> find_memory_type(uint32_t filter, vk::MemoryPropertyFlags props);
     Result<Shader> load_shader(std::span<const std::byte> spirv);

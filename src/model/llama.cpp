@@ -1,67 +1,15 @@
-#pragma once
-
-#include "gguf.hpp"
-#include "vk_backend.hpp"
-#include <vector>
+#include "llama.hpp"
+#include <cstring>
+#include <print>
 
 namespace tl {
 
-struct LlamaConfig {
-    uint32_t dim = 0;
-    uint32_t hidden_dim = 0;
-    uint32_t n_layers = 0;
-    uint32_t n_heads = 0;
-    uint32_t n_kv_heads = 0;
-    uint32_t vocab_size = 0;
-    uint32_t max_seq_len = 512;
-    float rope_theta = 10000.0f;
-    float norm_eps = 1e-5f;
+LlamaModel::~LlamaModel() {
+    for (auto* buf : buffers)
+        if (backend) backend->free_buffer(buf);
+}
 
-    uint32_t head_dim() const { return dim / n_heads; }
-    uint32_t kv_dim() const { return head_dim() * n_kv_heads; }
-
-    static Result<LlamaConfig> from_gguf(const gguf::GGUFFile& f);
-};
-
-struct LlamaLayer {
-    Tensor attn_norm;      // (dim,)
-    Tensor wq, wk, wv, wo; // attention weights
-    Tensor ffn_norm;       // (dim,)
-    Tensor w1, w2, w3;     // ffn weights
-};
-
-struct LlamaModel {
-    LlamaConfig config;
-    VulkanBackend* backend = nullptr;
-
-    Tensor tok_embd;       // (vocab_size, dim)
-    Tensor output_norm;    // (dim,)
-    Tensor output;         // (vocab_size, dim)
-    std::vector<LlamaLayer> layers;
-
-    // KV cache (per layer)
-    std::vector<Tensor> k_cache;  // (max_seq_len, kv_dim)
-    std::vector<Tensor> v_cache;
-
-    // Scratch tensors for forward pass
-    Tensor x, xb, xb2;     // (dim,)
-    Tensor q, k, v;        // query/key/value
-    Tensor att;            // attention scores
-    Tensor hb, hb2;        // hidden state
-
-    std::vector<VulkanBuffer*> buffers;
-
-    static Result<LlamaModel> load(const gguf::GGUFFile& f, VulkanBackend& backend);
-
-    Result<void> forward(int token, int pos, std::vector<float>& logits);
-
-private:
-    Result<Tensor> load_tensor(const gguf::GGUFFile& f, const char* name);
-    Result<Tensor> alloc_tensor(TensorType type, std::initializer_list<int64_t> dims);
-    VulkanBuffer* alloc_and_track(size_t size, bool device_local);
-};
-
-inline Result<LlamaConfig> LlamaConfig::from_gguf(const gguf::GGUFFile& f) {
+Result<LlamaConfig> LlamaConfig::from_gguf(const gguf::GGUFFile& f) {
     LlamaConfig c;
 
     auto get_u32 = [&](const char* key) -> std::optional<uint32_t> {
@@ -89,9 +37,8 @@ inline Result<LlamaConfig> LlamaConfig::from_gguf(const gguf::GGUFFile& f) {
     if (auto arch = f.get_string("general.architecture"); arch && *arch != "llama")
         return err("Unsupported architecture: " + *arch);
 
-    // Vocab size from token_embd tensor
     if (auto* t = f.get_tensor("token_embd.weight"))
-        c.vocab_size = uint32_t(t->dims[1]);
+        c.vocab_size = static_cast<uint32_t>(t->dims[1]);
     else
         return err("Missing token_embd.weight");
 
@@ -101,14 +48,14 @@ inline Result<LlamaConfig> LlamaConfig::from_gguf(const gguf::GGUFFile& f) {
     return c;
 }
 
-inline VulkanBuffer* LlamaModel::alloc_and_track(size_t size, bool device_local) {
+VulkanBuffer* LlamaModel::alloc_and_track(size_t size, bool device_local) {
     auto buf = backend->alloc_buffer(size, device_local);
     if (!buf) return nullptr;
     buffers.push_back(*buf);
     return *buf;
 }
 
-inline Result<Tensor> LlamaModel::alloc_tensor(TensorType type, std::initializer_list<int64_t> dims) {
+Result<Tensor> LlamaModel::alloc_tensor(TensorType type, std::initializer_list<int64_t> dims) {
     Tensor t;
     t.type = type;
     size_t i = 0;
@@ -121,7 +68,7 @@ inline Result<Tensor> LlamaModel::alloc_tensor(TensorType type, std::initializer
     return t;
 }
 
-inline Result<Tensor> LlamaModel::load_tensor(const gguf::GGUFFile& f, const char* name) {
+Result<Tensor> LlamaModel::load_tensor(const gguf::GGUFFile& f, const char* name) {
     auto* info = f.get_tensor(name);
     if (!info) return err(std::string("Tensor not found: ") + name);
 
@@ -129,7 +76,7 @@ inline Result<Tensor> LlamaModel::load_tensor(const gguf::GGUFFile& f, const cha
     t.name = name;
     t.type = static_cast<TensorType>(static_cast<uint32_t>(info->type));
     for (size_t i = 0; i < info->dims.size() && i < 4; ++i)
-        t.ne[i] = int64_t(info->dims[i]);
+        t.ne[i] = static_cast<int64_t>(info->dims[i]);
     t.compute_strides();
 
     auto* buf = alloc_and_track(t.nbytes(), true);
@@ -143,7 +90,7 @@ inline Result<Tensor> LlamaModel::load_tensor(const gguf::GGUFFile& f, const cha
     return t;
 }
 
-inline Result<LlamaModel> LlamaModel::load(const gguf::GGUFFile& f, VulkanBackend& be) {
+Result<LlamaModel> LlamaModel::load(const gguf::GGUFFile& f, VulkanBackend& be) {
     auto cfg = LlamaConfig::from_gguf(f);
     if (!cfg) return std::unexpected(cfg.error());
 
@@ -151,29 +98,33 @@ inline Result<LlamaModel> LlamaModel::load(const gguf::GGUFFile& f, VulkanBacken
     m.config = *cfg;
     m.backend = &be;
 
-    // Load embeddings and output
     if (auto t = m.load_tensor(f, "token_embd.weight")) m.tok_embd = *t;
     else return std::unexpected(t.error());
 
     if (auto t = m.load_tensor(f, "output_norm.weight")) m.output_norm = *t;
     else return std::unexpected(t.error());
 
-    // output might share weights with token_embd
-    if (f.get_tensor("output.weight")) {
-        if (auto t = m.load_tensor(f, "output.weight")) m.output = *t;
-        else return std::unexpected(t.error());
+    if (auto* info = f.get_tensor("output.weight")) {
+        auto type = static_cast<TensorType>(static_cast<uint32_t>(info->type));
+        if (type == TensorType::Q4_0 || type == TensorType::F32 || type == TensorType::F16 ||
+            type == TensorType::Q6_K) {
+            if (auto t = m.load_tensor(f, "output.weight")) m.output = *t;
+            else return std::unexpected(t.error());
+        } else {
+            std::println(stderr, "Note: output.weight is {} (unsupported), using tok_embd",
+                         type_name(type));
+            m.output = m.tok_embd;
+        }
     } else {
-        m.output = m.tok_embd;  // weight tying
+        m.output = m.tok_embd;
     }
 
-    // Load layers
     m.layers.resize(cfg->n_layers);
     for (uint32_t i = 0; i < cfg->n_layers; ++i) {
         auto& layer = m.layers[i];
         auto blk = [i](const char* suffix) {
             return "blk." + std::to_string(i) + "." + suffix;
         };
-
         if (auto t = m.load_tensor(f, blk("attn_norm.weight").c_str())) layer.attn_norm = *t;
         else return std::unexpected(t.error());
 
@@ -197,21 +148,19 @@ inline Result<LlamaModel> LlamaModel::load(const gguf::GGUFFile& f, VulkanBacken
         else return std::unexpected(t.error());
     }
 
-    // Allocate KV cache
     auto kv_dim = cfg->kv_dim();
     for (uint32_t i = 0; i < cfg->n_layers; ++i) {
-        if (auto t = m.alloc_tensor(TensorType::F32, {int64_t(cfg->max_seq_len), int64_t(kv_dim)}))
+        if (auto t = m.alloc_tensor(TensorType::F32, {static_cast<int64_t>(cfg->max_seq_len), static_cast<int64_t>(kv_dim)}))
             m.k_cache.push_back(*t);
         else return std::unexpected(t.error());
 
-        if (auto t = m.alloc_tensor(TensorType::F32, {int64_t(cfg->max_seq_len), int64_t(kv_dim)}))
+        if (auto t = m.alloc_tensor(TensorType::F32, {static_cast<int64_t>(cfg->max_seq_len), static_cast<int64_t>(kv_dim)}))
             m.v_cache.push_back(*t);
         else return std::unexpected(t.error());
     }
 
-    // Allocate scratch tensors
-    auto dim = int64_t(cfg->dim);
-    auto hidden = int64_t(cfg->hidden_dim);
+    auto dim = static_cast<int64_t>(cfg->dim);
+    auto hidden = static_cast<int64_t>(cfg->hidden_dim);
 
     if (auto t = m.alloc_tensor(TensorType::F32, {dim})) m.x = *t;
     else return std::unexpected(t.error());
@@ -221,83 +170,131 @@ inline Result<LlamaModel> LlamaModel::load(const gguf::GGUFFile& f, VulkanBacken
     else return std::unexpected(t.error());
     if (auto t = m.alloc_tensor(TensorType::F32, {dim})) m.q = *t;
     else return std::unexpected(t.error());
-    if (auto t = m.alloc_tensor(TensorType::F32, {int64_t(kv_dim)})) m.k = *t;
+    if (auto t = m.alloc_tensor(TensorType::F32, {static_cast<int64_t>(kv_dim)})) m.k = *t;
     else return std::unexpected(t.error());
-    if (auto t = m.alloc_tensor(TensorType::F32, {int64_t(kv_dim)})) m.v = *t;
+    if (auto t = m.alloc_tensor(TensorType::F32, {static_cast<int64_t>(kv_dim)})) m.v = *t;
     else return std::unexpected(t.error());
-    if (auto t = m.alloc_tensor(TensorType::F32, {int64_t(cfg->max_seq_len)})) m.att = *t;
+    if (auto t = m.alloc_tensor(TensorType::F32, {static_cast<int64_t>(cfg->max_seq_len)})) m.att = *t;
     else return std::unexpected(t.error());
     if (auto t = m.alloc_tensor(TensorType::F32, {hidden})) m.hb = *t;
     else return std::unexpected(t.error());
     if (auto t = m.alloc_tensor(TensorType::F32, {hidden})) m.hb2 = *t;
     else return std::unexpected(t.error());
 
+    if (auto t = m.alloc_tensor(TensorType::F32, {static_cast<int64_t>(cfg->vocab_size)})) m.logits = *t;
+    else return std::unexpected(t.error());
+
+    auto tok_buf = m.backend->alloc_buffer(sizeof(uint32_t), false);
+    if (!tok_buf) return err("Failed to alloc next_tok buffer");
+    m.buffers.push_back(*tok_buf);
+    m.next_tok.type = TensorType::F32;
+    m.next_tok.ne = {1, 1, 1, 1};
+    m.next_tok.buffer = *tok_buf;
+    m.next_tok.compute_strides();
+
     return m;
 }
 
-inline Result<void> LlamaModel::forward(int token, int pos, std::vector<float>& logits) {
+Result<void> LlamaModel::forward(int token, int pos) {
     auto& c = config;
 
-    // Token embedding: x = tok_embd[token]
-    // TODO: implement proper embedding lookup (copy row from tok_embd to x)
-    (void)token;
+    if (auto r = backend->get_rows(x, tok_embd, token); !r)
+        return std::unexpected(r.error());
 
-    // For each layer
     for (uint32_t l = 0; l < c.n_layers; ++l) {
         auto& layer = layers[l];
 
-        // Attention norm
         if (auto r = backend->rms_norm(xb, x, layer.attn_norm, c.norm_eps); !r)
             return std::unexpected(r.error());
 
-        // Q, K, V projections
         if (auto r = backend->mat_vec(q, layer.wq, xb); !r) return std::unexpected(r.error());
         if (auto r = backend->mat_vec(k, layer.wk, xb); !r) return std::unexpected(r.error());
         if (auto r = backend->mat_vec(v, layer.wv, xb); !r) return std::unexpected(r.error());
 
-        // RoPE
-        if (auto r = backend->rope(q, q, pos, c.rope_theta); !r) return std::unexpected(r.error());
-        if (auto r = backend->rope(k, k, pos, c.rope_theta); !r) return std::unexpected(r.error());
+        int hd = static_cast<int>(c.head_dim());
+        if (auto r = backend->rope(q, q, pos, hd, c.rope_theta); !r) return std::unexpected(r.error());
+        if (auto r = backend->rope(k, k, pos, hd, c.rope_theta); !r) return std::unexpected(r.error());
 
-        // Cache K, V at position pos
-        // (simplified - would need proper cache indexing)
+        if (auto r = backend->copy_row(k_cache[l], k, pos); !r) return std::unexpected(r.error());
+        if (auto r = backend->copy_row(v_cache[l], v, pos); !r) return std::unexpected(r.error());
 
-        // Attention (simplified - single head for now)
-        // att = softmax(Q @ K^T / sqrt(head_dim))
-        // xb = att @ V
+        int seq_len = pos + 1;
+        for (uint32_t h = 0; h < c.n_heads; ++h) {
+            int kv_h = static_cast<int>(h * c.n_kv_heads / c.n_heads);
+            int head_dim = static_cast<int>(c.head_dim());
 
-        // Output projection
+            if (auto r = backend->attn_score(att, q, k_cache[l], static_cast<int>(h), kv_h, head_dim, seq_len); !r)
+                return std::unexpected(r.error());
+
+            Tensor att_slice = att;
+            att_slice.ne[0] = seq_len;
+            if (auto r = backend->softmax(att_slice, att_slice); !r)
+                return std::unexpected(r.error());
+
+            if (auto r = backend->attn_output(xb, att_slice, v_cache[l], static_cast<int>(h), kv_h, head_dim, seq_len); !r)
+                return std::unexpected(r.error());
+        }
+
         if (auto r = backend->mat_vec(xb2, layer.wo, xb); !r) return std::unexpected(r.error());
-
-        // Residual
         if (auto r = backend->add(x, x, xb2); !r) return std::unexpected(r.error());
 
-        // FFN norm
         if (auto r = backend->rms_norm(xb, x, layer.ffn_norm, c.norm_eps); !r)
             return std::unexpected(r.error());
 
-        // FFN: SwiGLU
         if (auto r = backend->mat_vec(hb, layer.w1, xb); !r) return std::unexpected(r.error());
         if (auto r = backend->mat_vec(hb2, layer.w3, xb); !r) return std::unexpected(r.error());
         if (auto r = backend->silu(hb, hb); !r) return std::unexpected(r.error());
         if (auto r = backend->mul(hb, hb, hb2); !r) return std::unexpected(r.error());
         if (auto r = backend->mat_vec(xb, layer.w2, hb); !r) return std::unexpected(r.error());
 
-        // Residual
         if (auto r = backend->add(x, x, xb); !r) return std::unexpected(r.error());
     }
 
-    // Final norm
     if (auto r = backend->rms_norm(x, x, output_norm, c.norm_eps); !r)
         return std::unexpected(r.error());
 
-    // Output projection to logits
-    // For now, download x and compute logits on CPU (simplified)
-    logits.resize(c.vocab_size);
-
-    if (auto r = backend->synchronize(); !r) return std::unexpected(r.error());
+    if (auto r = backend->mat_vec(logits, output, x); !r)
+        return std::unexpected(r.error());
 
     return {};
+}
+
+Result<std::vector<int>> LlamaModel::generate(const std::vector<int>& prompt, int max_tokens, int eos_id) {
+    std::vector<int> result;
+
+    for (size_t i = 0; i < prompt.size(); ++i) {
+        if (auto r = forward(prompt[i], static_cast<int>(i)); !r)
+            return std::unexpected(r.error());
+        if (auto r = backend->synchronize(); !r)
+            return std::unexpected(r.error());
+    }
+
+    if (auto r = backend->argmax(next_tok, logits); !r)
+        return std::unexpected(r.error());
+    if (auto r = backend->synchronize(); !r)
+        return std::unexpected(r.error());
+
+    auto* tok_buf = static_cast<VulkanBuffer*>(next_tok.buffer);
+    int token = *static_cast<int*>(tok_buf->data());
+    int pos = static_cast<int>(prompt.size());
+
+    while (static_cast<int>(result.size()) < max_tokens && token != eos_id) {
+        result.push_back(token);
+
+        if (auto r = forward(token, pos++); !r)
+            return std::unexpected(r.error());
+        if (auto r = backend->synchronize(); !r)
+            return std::unexpected(r.error());
+
+        if (auto r = backend->argmax(next_tok, logits); !r)
+            return std::unexpected(r.error());
+        if (auto r = backend->synchronize(); !r)
+            return std::unexpected(r.error());
+
+        token = *static_cast<int*>(tok_buf->data());
+    }
+
+    return result;
 }
 
 } // namespace tl

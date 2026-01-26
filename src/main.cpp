@@ -1,98 +1,101 @@
 #include "gguf.hpp"
+#include "model/llama.hpp"
 #include "tokenizer.hpp"
 #include "vk_backend.hpp"
 
-#include <array>
 #include <print>
 
 int main(int argc, char* argv[]) {
-    std::println("=== Vulkan Backend Test ===");
-
-    if (auto backend = tl::VulkanBackend::create(0)) {
-        std::println("  Backend: {}", backend->name());
-
-        // Test buffer alloc/upload/download
-        auto buf = backend->device_buffer_type()->alloc(16);
-        if (buf) {
-            std::array<float, 4> data = {1.0f, 2.0f, 3.0f, 4.0f};
-            auto* vbuf = static_cast<tl::VulkanBuffer*>(*buf);
-            (void)backend->upload(*vbuf, data.data(), sizeof(data));
-
-            std::array<float, 4> result{};
-            (void)backend->download(*vbuf, result.data(), sizeof(result));
-            std::println("  Upload/Download: [{}, {}, {}, {}]", result[0], result[1], result[2], result[3]);
-
-            backend->device_buffer_type()->free(*buf);
-        }
-
-        // Test tensor ops with add shader
-        if (backend->supports_op(tl::Op::Add)) {
-            constexpr size_t N = 64;
-            auto buf_a = backend->alloc_buffer(N * sizeof(float), true);
-            auto buf_b = backend->alloc_buffer(N * sizeof(float), true);
-            auto buf_c = backend->alloc_buffer(N * sizeof(float), true);
-
-            if (buf_a && buf_b && buf_c) {
-                std::array<float, N> a{}, b{};
-                for (size_t i = 0; i < N; ++i) { a[i] = float(i); b[i] = float(i * 2); }
-                (void)backend->upload(**buf_a, a.data(), sizeof(a));
-                (void)backend->upload(**buf_b, b.data(), sizeof(b));
-
-                tl::Tensor ta, tb, tc;
-                ta.type = tb.type = tc.type = tl::TensorType::F32;
-                ta.ne = tb.ne = tc.ne = {int64_t(N), 1, 1, 1};
-                ta.buffer = *buf_a; tb.buffer = *buf_b; tc.buffer = *buf_c;
-                ta.compute_strides(); tb.compute_strides(); tc.compute_strides();
-
-                (void)backend->add(tc, ta, tb);
-                (void)backend->synchronize();
-
-                std::array<float, N> c{};
-                (void)backend->download(**buf_c, c.data(), sizeof(c));
-                std::println("  Add: c[0]={}, c[63]={} (expect 0, 189)", c[0], c[63]);
-
-                backend->free_buffer(*buf_a);
-                backend->free_buffer(*buf_b);
-                backend->free_buffer(*buf_c);
-            }
-        }
-    } else {
-        std::println("  Failed to create backend: {}", backend.error());
-    }
-    std::println("");
-
     if (argc < 2) {
         std::println("Usage: {} <model.gguf>", argv[0]);
         return 1;
     }
 
+    std::println("[1] Opening GGUF file...");
     auto result = gguf::GGUFFile::open(argv[1]);
     if (!result) {
         std::println("Error: {}", result.error());
         return 1;
     }
 
+    std::println("[2] GGUF loaded");
     result->print_summary();
 
+    // Check rope parameters
+    if (auto theta = result->get_meta<float>("llama.rope.freq_base"))
+        std::println("llama.rope.freq_base = {}", *theta);
+    if (auto eps = result->get_meta<float>("llama.attention.layer_norm_rms_epsilon"))
+        std::println("llama.attention.layer_norm_rms_epsilon = {}", *eps);
+
+    std::println("[3] Creating tokenizer...");
     auto tok = tinylama::Tokenizer::from_gguf(*result);
     if (!tok) {
         std::println("Tokenizer error: {}", tok.error());
         return 1;
     }
 
-    std::println("\nTokenizer: vocab_size={}, bos={}, eos={}",
+    std::println("Tokenizer: vocab_size={}, bos={}, eos={}",
                  tok->vocab_size(), tok->bos_id(), tok->eos_id());
 
-    std::string_view test_text = "Hello world";
-    auto ids = tok->encode(test_text);
-    auto decoded = tok->decode(ids);
+    std::println("[4] Creating Vulkan backend...");
+    auto backend = tl::VulkanBackend::create(0);
+    if (!backend) {
+        std::println("Failed to create Vulkan backend: {}", backend.error());
+        return 1;
+    }
+    std::println("[5] Backend created: {}", backend->name());
 
-    std::println("Input: \"{}\"", test_text);
-    std::print("IDs: [");
-    for (size_t i = 0; i < ids.size(); ++i)
-        std::print("{}{}", ids[i], i + 1 < ids.size() ? ", " : "");
+    std::println("[6] Loading model...");
+    auto model = tl::LlamaModel::load(*result, *backend);
+    if (!model) {
+        std::println("Failed to load model: {}", model.error());
+        return 1;
+    }
+
+    std::println("[7] Model loaded: dim={}, layers={}, heads={}, kv_heads={}, head_dim={}, vocab={}",
+                 model->config.dim, model->config.n_layers,
+                 model->config.n_heads, model->config.n_kv_heads,
+                 model->config.head_dim(), model->config.vocab_size);
+    std::println("    tok_embd: type={}, dims=[{}, {}]",
+                 type_name(model->tok_embd.type), model->tok_embd.ne[0], model->tok_embd.ne[1]);
+    std::println("    output: type={}, dims=[{}, {}]",
+                 type_name(model->output.type), model->output.ne[0], model->output.ne[1]);
+    auto& L0 = model->layers[0];
+    std::println("    Layer 0 wq: dims=[{}, {}], wk: dims=[{}, {}], wv: dims=[{}, {}], wo: dims=[{}, {}]",
+                 L0.wq.ne[0], L0.wq.ne[1], L0.wk.ne[0], L0.wk.ne[1],
+                 L0.wv.ne[0], L0.wv.ne[1], L0.wo.ne[0], L0.wo.ne[1]);
+
+    std::string prompt = argc > 2 ? argv[2] : "";
+    auto prompt_ids = tok->encode(prompt);
+    std::print("[8] Prompt: \"{}\" -> tokens: [", prompt);
+    for (size_t i = 0; i < prompt_ids.size(); ++i)
+        std::print("{}{}", prompt_ids[i], i + 1 < prompt_ids.size() ? ", " : "");
     std::println("]");
-    std::println("Decoded: \"{}\"", decoded);
+
+    std::println("[9] Generating...");
+    auto generated = model->generate(prompt_ids, 50, tok->eos_id());
+    if (!generated) {
+        std::println("Generation failed: {}", generated.error());
+        return 1;
+    }
+
+    std::print("Generated IDs: [");
+    for (size_t i = 0; i < generated->size(); ++i) {
+        std::print("{}", (*generated)[i]);
+        if (i + 1 < generated->size()) std::print(", ");
+    }
+    std::println("]");
+
+    std::println("Token details:");
+    for (size_t i = 0; i < std::min(generated->size(), size_t(5)); ++i) {
+        auto id = (*generated)[i];
+        std::vector<int> single = {id};
+        std::println("  {} -> \"{}\"", id, tok->decode(single));
+    }
+
+    auto full_ids = prompt_ids;
+    full_ids.insert(full_ids.end(), generated->begin(), generated->end());
+    std::println("Output: \"{}\"", tok->decode(full_ids));
 
     return 0;
 }

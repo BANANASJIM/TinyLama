@@ -1,13 +1,15 @@
 [[vk::binding(0)]] RWStructuredBuffer<float> x;
 [[vk::binding(1)]] RWStructuredBuffer<float> y;
-[[vk::binding(2)]] RWStructuredBuffer<uint> params; // [0]=n
+
+struct Params { uint n; };
+[[vk::push_constant]] Params params;
 
 static const uint BLOCK_SIZE = 256;
 groupshared float shared[BLOCK_SIZE];
 
 [numthreads(BLOCK_SIZE, 1, 1)]
 void main(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupThreadID) {
-    uint n = params[0];
+    uint n = params.n;
     uint lid = gid.x;
 
     // Pass 1: Find max

@@ -7,7 +7,34 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 find_package(Vulkan REQUIRED)
 
-add_executable(tinylama src/main.cpp src/vk_backend.cpp)
+find_program(SLANGC slangc HINTS ENV PATH)
+if(NOT SLANGC)
+    message(WARNING "slangc not found, shaders must be pre-compiled")
+endif()
+
+set(SHADER_SOURCES
+    add mul silu rms_norm softmax mat_vec mat_vec_q4_0 mat_vec_q6_k rope dequant_q4_0
+    get_rows copy_row attn_score attn_output argmax
+)
+
+foreach(shader ${SHADER_SOURCES})
+    set(src ${CMAKE_SOURCE_DIR}/shaders/${shader}.slang)
+    set(spv ${CMAKE_SOURCE_DIR}/shaders/${shader}.spv)
+    if(SLANGC)
+        add_custom_command(
+            OUTPUT ${spv}
+            COMMAND ${SLANGC} -profile glsl_450 -target spirv -stage compute -entry main -o ${spv} ${src}
+            DEPENDS ${src}
+            COMMENT "Compiling ${shader}.slang"
+        )
+    endif()
+    list(APPEND SHADER_OUTPUTS ${spv})
+endforeach()
+
+add_custom_target(shaders DEPENDS ${SHADER_OUTPUTS})
+
+add_executable(tinylama src/main.cpp src/vk_backend.cpp src/model/llama.cpp)
+add_dependencies(tinylama shaders)
 target_include_directories(tinylama PRIVATE src)
 target_link_libraries(tinylama PRIVATE Vulkan::Vulkan)
 
@@ -27,3 +54,5 @@ target_compile_options(tinylama PRIVATE
     -Wnon-virtual-dtor
     -Wold-style-cast
 )
+
+add_subdirectory(test)

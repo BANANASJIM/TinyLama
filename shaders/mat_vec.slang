@@ -1,15 +1,17 @@
 [[vk::binding(0)]] RWStructuredBuffer<float> A;  // rows x cols, row-major
 [[vk::binding(1)]] RWStructuredBuffer<float> x;  // cols
 [[vk::binding(2)]] RWStructuredBuffer<float> y;  // rows
-[[vk::binding(3)]] RWStructuredBuffer<uint> params; // [0]=rows, [1]=cols
+
+struct Params { uint rows; uint cols; };
+[[vk::push_constant]] Params params;
 
 static const uint BLOCK_SIZE = 256;
 groupshared float shared[BLOCK_SIZE];
 
 [numthreads(BLOCK_SIZE, 1, 1)]
 void main(uint3 gid : SV_GroupThreadID, uint3 wgid : SV_GroupID) {
-    uint rows = params[0];
-    uint cols = params[1];
+    uint rows = params.rows;
+    uint cols = params.cols;
     uint row = wgid.x;
     uint lid = gid.x;
 
