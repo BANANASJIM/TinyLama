@@ -3,74 +3,61 @@
 #include "vk_backend.hpp"
 
 #include <array>
-#include <fstream>
 #include <print>
 
-static std::vector<std::byte> read_file(const char* path) {
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f) return {};
-    auto size = f.tellg();
-    f.seekg(0);
-    std::vector<std::byte> data(static_cast<size_t>(size));
-    f.read(reinterpret_cast<char*>(data.data()), size);
-    return data;
-}
-
 int main(int argc, char* argv[]) {
-    std::println("=== Vulkan Devices ===");
-    for (const auto& dev : gpu::VulkanDevice::enumerate())
-        std::println("  {} ({} MB)", dev.name, dev.totalMemory / 1024 / 1024);
+    std::println("=== Vulkan Backend Test ===");
 
-    if (auto dev = gpu::VulkanDevice::create(0)) {
-        // Test upload/download
-        auto buf = dev->alloc(16, gpu::MemoryType::Device);
+    if (auto backend = tl::VulkanBackend::create(0)) {
+        std::println("  Backend: {}", backend->name());
+
+        // Test buffer alloc/upload/download
+        auto buf = backend->device_buffer_type()->alloc(16);
         if (buf) {
             std::array<float, 4> data = {1.0f, 2.0f, 3.0f, 4.0f};
-            (void)dev->upload(*buf, std::as_bytes(std::span(data)));
-            auto result = dev->download(*buf, 16);
-            if (result) {
-                auto out = std::span(reinterpret_cast<const float*>(result->data()), 4);
-                std::println("  Upload/Download: [{}, {}, {}, {}]", out[0], out[1], out[2], out[3]);
-            }
-            dev->free(*buf);
+            auto* vbuf = static_cast<tl::VulkanBuffer*>(*buf);
+            (void)backend->upload(*vbuf, data.data(), sizeof(data));
+
+            std::array<float, 4> result{};
+            (void)backend->download(*vbuf, result.data(), sizeof(result));
+            std::println("  Upload/Download: [{}, {}, {}, {}]", result[0], result[1], result[2], result[3]);
+
+            backend->device_buffer_type()->free(*buf);
         }
 
-        // Test compute shader
-        auto spirv = read_file("shaders/add.spv");
-        if (!spirv.empty()) {
-            auto shader = dev->load_shader(spirv);
-            auto layout = dev->create_layout(3);
-            auto pipeline = dev->create_pipeline(*shader, *layout);
-            auto pool = dev->create_desc_pool(*layout, 1);
-            auto ds = dev->alloc_desc_set(*pool, *layout);
-
+        // Test tensor ops with add shader
+        if (backend->supports_op(tl::Op::Add)) {
             constexpr size_t N = 64;
-            auto buf_a = dev->alloc(N * sizeof(float), gpu::MemoryType::Device);
-            auto buf_b = dev->alloc(N * sizeof(float), gpu::MemoryType::Device);
-            auto buf_c = dev->alloc(N * sizeof(float), gpu::MemoryType::Device);
+            auto buf_a = backend->alloc_buffer(N * sizeof(float), true);
+            auto buf_b = backend->alloc_buffer(N * sizeof(float), true);
+            auto buf_c = backend->alloc_buffer(N * sizeof(float), true);
 
-            std::array<float, N> a, b;
-            for (size_t i = 0; i < N; ++i) { a[i] = static_cast<float>(i); b[i] = static_cast<float>(i * 2); }
-            (void)dev->upload(*buf_a, std::as_bytes(std::span(a)));
-            (void)dev->upload(*buf_b, std::as_bytes(std::span(b)));
+            if (buf_a && buf_b && buf_c) {
+                std::array<float, N> a{}, b{};
+                for (size_t i = 0; i < N; ++i) { a[i] = float(i); b[i] = float(i * 2); }
+                (void)backend->upload(**buf_a, a.data(), sizeof(a));
+                (void)backend->upload(**buf_b, b.data(), sizeof(b));
 
-            std::array<gpu::VulkanDevice::Buffer*, 3> bufs = {&*buf_a, &*buf_b, &*buf_c};
-            dev->update_desc_set(*ds, bufs);
-            (void)dev->dispatch(*pipeline, *layout, *ds, 1, 1, 1);
-            (void)dev->sync();
+                tl::Tensor ta, tb, tc;
+                ta.type = tb.type = tc.type = tl::TensorType::F32;
+                ta.ne = tb.ne = tc.ne = {int64_t(N), 1, 1, 1};
+                ta.buffer = *buf_a; tb.buffer = *buf_b; tc.buffer = *buf_c;
+                ta.compute_strides(); tb.compute_strides(); tc.compute_strides();
 
-            auto result = dev->download(*buf_c, N * sizeof(float));
-            if (result) {
-                auto c = std::span(reinterpret_cast<const float*>(result->data()), N);
-                std::println("  Compute: c[0]={}, c[63]={} (expect 0, 189)", c[0], c[63]);
+                (void)backend->add(tc, ta, tb);
+                (void)backend->synchronize();
+
+                std::array<float, N> c{};
+                (void)backend->download(**buf_c, c.data(), sizeof(c));
+                std::println("  Add: c[0]={}, c[63]={} (expect 0, 189)", c[0], c[63]);
+
+                backend->free_buffer(*buf_a);
+                backend->free_buffer(*buf_b);
+                backend->free_buffer(*buf_c);
             }
-
-            dev->free(*buf_a); dev->free(*buf_b); dev->free(*buf_c);
-            dev->destroy_desc_pool(*pool);
-            dev->destroy_pipeline(*pipeline);
-            dev->destroy_layout(*layout);
-            dev->unload_shader(*shader);
         }
+    } else {
+        std::println("  Failed to create backend: {}", backend.error());
     }
     std::println("");
 

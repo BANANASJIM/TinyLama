@@ -1,46 +1,38 @@
 #include "vk_backend.hpp"
+#include <cstring>
+#include <fstream>
 
-namespace gpu {
+namespace tl {
 
-auto VulkanDevice::enumerate() -> std::vector<DeviceInfo> {
-    std::vector<DeviceInfo> result;
+BufferType* VulkanBuffer::type() const { return m_type; }
 
-    vk::ApplicationInfo app_info("TinyLama", 1, "TinyLama", 1, VK_API_VERSION_1_3);
-    vk::InstanceCreateInfo inst_info({}, &app_info);
-
-    vk::Instance instance;
-    try {
-        instance = vk::createInstance(inst_info);
-    } catch (...) {
-        return result;
-    }
-
-    for (const auto& dev : instance.enumeratePhysicalDevices()) {
-        auto props = dev.getProperties();
-        auto mem = dev.getMemoryProperties();
-
-        size_t total = 0;
-        for (uint32_t i = 0; i < mem.memoryHeapCount; ++i)
-            if (mem.memoryHeaps[i].flags & vk::MemoryHeapFlagBits::eDeviceLocal)
-                total += mem.memoryHeaps[i].size;
-
-        result.push_back({
-            .backend = Backend::Vulkan,
-            .name = props.deviceName.data(),
-            .totalMemory = total,
-            .computeUnits = props.limits.maxComputeWorkGroupCount[0],
-            .maxThreadsPerUnit = props.limits.maxComputeWorkGroupSize[0],
-        });
-    }
-
-    instance.destroy();
-    return result;
+Result<Buffer*> VulkanBufferType::alloc(size_t size) {
+    auto buf = backend->alloc_buffer(size, is_device);
+    if (!buf) return std::unexpected(buf.error());
+    return *buf;
 }
 
-auto VulkanDevice::create(uint32_t idx) -> Result<VulkanDevice> {
-    VulkanDevice dev;
+void VulkanBufferType::free(Buffer* buf) {
+    backend->free_buffer(static_cast<VulkanBuffer*>(buf));
+}
 
-    // Instance
+bool VulkanBufferType::supports_backend(Backend* b) const {
+    return b == static_cast<Backend*>(backend);
+}
+
+static std::vector<std::byte> read_file(const char* path) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) return {};
+    auto size = static_cast<size_t>(f.tellg());
+    f.seekg(0);
+    std::vector<std::byte> data(size);
+    f.read(reinterpret_cast<char*>(data.data()), std::streamsize(size));
+    return data;
+}
+
+Result<VulkanBackend> VulkanBackend::create(uint32_t idx) {
+    VulkanBackend dev;
+
     vk::ApplicationInfo app_info("TinyLama", 1, "TinyLama", 1, VK_API_VERSION_1_3);
     vk::InstanceCreateInfo inst_info({}, &app_info);
     try {
@@ -49,13 +41,11 @@ auto VulkanDevice::create(uint32_t idx) -> Result<VulkanDevice> {
         return err(std::string("Instance: ") + e.what());
     }
 
-    // Physical device
     auto devices = dev.m_instance.enumeratePhysicalDevices();
     if (idx >= devices.size())
         return err("Device index out of range");
     dev.m_phys_device = devices[idx];
 
-    // Queue family
     auto queues = dev.m_phys_device.getQueueFamilyProperties();
     for (uint32_t i = 0; i < queues.size(); ++i) {
         if (queues[i].queueFlags & vk::QueueFlagBits::eCompute) {
@@ -64,7 +54,6 @@ auto VulkanDevice::create(uint32_t idx) -> Result<VulkanDevice> {
         }
     }
 
-    // Logical device
     float priority = 1.0f;
     vk::DeviceQueueCreateInfo queue_info({}, dev.m_queue_family, 1, &priority);
     vk::DeviceCreateInfo dev_info({}, queue_info);
@@ -76,39 +65,56 @@ auto VulkanDevice::create(uint32_t idx) -> Result<VulkanDevice> {
 
     dev.m_queue = dev.m_device.getQueue(dev.m_queue_family, 0);
 
-    // Command pool & buffer
     vk::CommandPoolCreateInfo pool_info(vk::CommandPoolCreateFlagBits::eResetCommandBuffer, dev.m_queue_family);
     dev.m_cmd_pool = dev.m_device.createCommandPool(pool_info);
 
     vk::CommandBufferAllocateInfo alloc_info(dev.m_cmd_pool, vk::CommandBufferLevel::ePrimary, 1);
     dev.m_cmd_buf = dev.m_device.allocateCommandBuffers(alloc_info)[0];
 
+    dev.m_host_buffer_type.backend = &dev;
+    dev.m_host_buffer_type.is_device = false;
+    dev.m_device_buffer_type.backend = &dev;
+    dev.m_device_buffer_type.is_device = true;
+
+    dev.init_pipelines();
     return dev;
 }
 
-VulkanDevice::~VulkanDevice() {
+VulkanBackend::~VulkanBackend() {
     if (m_device) {
         m_device.waitIdle();
+        for (auto& [op, p] : m_pipelines)
+            if (p.handle) m_device.destroyPipeline(p.handle);
+        for (auto& [op, l] : m_layouts) {
+            if (l.layout) m_device.destroyPipelineLayout(l.layout);
+            if (l.desc_layout) m_device.destroyDescriptorSetLayout(l.desc_layout);
+        }
+        if (m_desc_pool.pool) m_device.destroyDescriptorPool(m_desc_pool.pool);
         if (m_cmd_pool) m_device.destroyCommandPool(m_cmd_pool);
         m_device.destroy();
     }
     if (m_instance) m_instance.destroy();
 }
 
-VulkanDevice::VulkanDevice(VulkanDevice&& o) noexcept
+VulkanBackend::VulkanBackend(VulkanBackend&& o) noexcept
     : m_instance(o.m_instance), m_phys_device(o.m_phys_device), m_device(o.m_device)
     , m_queue(o.m_queue), m_cmd_pool(o.m_cmd_pool), m_cmd_buf(o.m_cmd_buf)
-    , m_queue_family(o.m_queue_family) {
+    , m_queue_family(o.m_queue_family), m_pipelines(std::move(o.m_pipelines))
+    , m_layouts(std::move(o.m_layouts)), m_desc_pool(o.m_desc_pool) {
     o.m_instance = nullptr;
     o.m_device = nullptr;
+    o.m_desc_pool = {};
+    m_host_buffer_type.backend = this;
+    m_device_buffer_type.backend = this;
+    m_device_buffer_type.is_device = true;
 }
 
-VulkanDevice& VulkanDevice::operator=(VulkanDevice&& o) noexcept {
-    if (this != &o) { this->~VulkanDevice(); new (this) VulkanDevice(std::move(o)); }
+VulkanBackend& VulkanBackend::operator=(VulkanBackend&& o) noexcept {
+    if (this != &o) { this->~VulkanBackend(); new (this) VulkanBackend(std::move(o)); }
     return *this;
 }
 
-auto VulkanDevice::find_memory_type(uint32_t filter, vk::MemoryPropertyFlags props) -> Result<uint32_t> {
+Result<uint32_t> VulkanBackend::find_memory_type(uint32_t filter, vk::MemoryPropertyFlags props) {
     auto mem = m_phys_device.getMemoryProperties();
     for (uint32_t i = 0; i < mem.memoryTypeCount; ++i)
         if ((filter & (1 << i)) && (mem.memoryTypes[i].propertyFlags & props) == props)
@@ -116,98 +122,131 @@ auto VulkanDevice::find_memory_type(uint32_t filter, vk::MemoryPropertyFlags pro
     return err("No suitable memory type");
 }
 
-auto VulkanDevice::alloc(size_t size, MemoryType type) -> Result<Buffer> {
-    Buffer buf{};
-    buf.size = size;
+Result<VulkanBuffer*> VulkanBackend::alloc_buffer(size_t size, bool device_local) {
+    auto buf = new VulkanBuffer();
+    buf->m_size = size;
+    buf->m_type = device_local ? &m_device_buffer_type : &m_host_buffer_type;
 
     vk::BufferUsageFlags usage = vk::BufferUsageFlagBits::eStorageBuffer
                                | vk::BufferUsageFlagBits::eTransferSrc
                                | vk::BufferUsageFlagBits::eTransferDst;
 
-    buf.handle = m_device.createBuffer({{}, size, usage});
+    buf->handle = m_device.createBuffer({{}, size, usage});
+    auto req = m_device.getBufferMemoryRequirements(buf->handle);
 
-    auto req = m_device.getBufferMemoryRequirements(buf.handle);
-
-    vk::MemoryPropertyFlags mem_flags = (type == MemoryType::Device)
+    vk::MemoryPropertyFlags mem_flags = device_local
         ? vk::MemoryPropertyFlagBits::eDeviceLocal
         : vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
 
     auto mem_type = find_memory_type(req.memoryTypeBits, mem_flags);
     if (!mem_type) {
-        m_device.destroyBuffer(buf.handle);
+        m_device.destroyBuffer(buf->handle);
+        delete buf;
         return std::unexpected(mem_type.error());
     }
 
-    buf.memory = m_device.allocateMemory({req.size, *mem_type});
-    m_device.bindBufferMemory(buf.handle, buf.memory, 0);
+    buf->memory = m_device.allocateMemory({req.size, *mem_type});
+    m_device.bindBufferMemory(buf->handle, buf->memory, 0);
 
-    if (type == MemoryType::Staging)
-        buf.mapped = m_device.mapMemory(buf.memory, 0, size);
+    if (!device_local)
+        buf->mapped = m_device.mapMemory(buf->memory, 0, size);
 
     return buf;
 }
 
-void VulkanDevice::free(Buffer& buf) {
-    if (!buf.handle) return;
-    if (buf.mapped) m_device.unmapMemory(buf.memory);
-    m_device.destroyBuffer(buf.handle);
-    m_device.freeMemory(buf.memory);
-    buf = {};
+void VulkanBackend::free_buffer(VulkanBuffer* buf) {
+    if (!buf) return;
+    if (buf->mapped) m_device.unmapMemory(buf->memory);
+    m_device.destroyBuffer(buf->handle);
+    m_device.freeMemory(buf->memory);
+    delete buf;
 }
 
-auto VulkanDevice::upload(Buffer& dst, std::span<const std::byte> src) -> Result<void> {
-    if (src.size() > dst.size)
+Result<void> VulkanBackend::upload(VulkanBuffer& dst, const void* src, size_t size) {
+    if (size > dst.m_size)
         return err("Upload size exceeds buffer");
 
     if (dst.mapped) {
-        std::memcpy(dst.mapped, src.data(), src.size());
+        std::memcpy(dst.mapped, src, size);
         return {};
     }
 
-    // Use staging buffer
-    auto staging = alloc(src.size(), MemoryType::Staging);
+    auto staging = alloc_buffer(size, false);
     if (!staging) return std::unexpected(staging.error());
 
-    std::memcpy(staging->mapped, src.data(), src.size());
+    std::memcpy((*staging)->mapped, src, size);
 
     m_cmd_buf.begin({vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
-    m_cmd_buf.copyBuffer(staging->handle, dst.handle, vk::BufferCopy(0, 0, src.size()));
+    m_cmd_buf.copyBuffer((*staging)->handle, dst.handle, vk::BufferCopy(0, 0, size));
     m_cmd_buf.end();
 
     m_queue.submit(vk::SubmitInfo({}, {}, m_cmd_buf));
     m_queue.waitIdle();
 
-    free(*staging);
+    free_buffer(*staging);
     return {};
 }
 
-auto VulkanDevice::download(const Buffer& src, size_t size) -> Result<std::vector<std::byte>> {
-    if (size > src.size) size = src.size;
-
-    std::vector<std::byte> result(size);
+Result<void> VulkanBackend::download(const VulkanBuffer& src, void* dst, size_t size) {
+    if (size > src.m_size) size = src.m_size;
 
     if (src.mapped) {
-        std::memcpy(result.data(), src.mapped, size);
-        return result;
+        std::memcpy(dst, src.mapped, size);
+        return {};
     }
 
-    // Use staging buffer
-    auto staging = alloc(size, MemoryType::Staging);
+    auto staging = alloc_buffer(size, false);
     if (!staging) return std::unexpected(staging.error());
 
     m_cmd_buf.begin({vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
-    m_cmd_buf.copyBuffer(src.handle, staging->handle, vk::BufferCopy(0, 0, size));
+    m_cmd_buf.copyBuffer(src.handle, (*staging)->handle, vk::BufferCopy(0, 0, size));
     m_cmd_buf.end();
 
     m_queue.submit(vk::SubmitInfo({}, {}, m_cmd_buf));
     m_queue.waitIdle();
 
-    std::memcpy(result.data(), staging->mapped, size);
-    free(*staging);
-    return result;
+    std::memcpy(dst, (*staging)->mapped, size);
+    free_buffer(*staging);
+    return {};
 }
 
-auto VulkanDevice::load_shader(std::span<const std::byte> spirv) -> Result<Shader> {
+Result<void> VulkanBackend::tensor_set(Tensor& t, const void* data, size_t offset, size_t size) {
+    if (!t.buffer) return err("Tensor has no buffer");
+    auto* vbuf = static_cast<VulkanBuffer*>(t.buffer);
+    return upload(*vbuf, static_cast<const char*>(data) + offset, size);
+}
+
+Result<void> VulkanBackend::tensor_get(const Tensor& t, void* data, size_t offset, size_t size) {
+    if (!t.buffer) return err("Tensor has no buffer");
+    auto* vbuf = static_cast<VulkanBuffer*>(t.buffer);
+    return download(*vbuf, static_cast<char*>(data) + offset, size);
+}
+
+Result<void> VulkanBackend::tensor_copy(const Tensor& src, Tensor& dst) {
+    if (!src.buffer || !dst.buffer) return err("Tensor has no buffer");
+    auto* src_buf = static_cast<VulkanBuffer*>(src.buffer);
+    auto* dst_buf = static_cast<VulkanBuffer*>(dst.buffer);
+
+    m_cmd_buf.begin({vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+    m_cmd_buf.copyBuffer(src_buf->handle, dst_buf->handle,
+                         vk::BufferCopy(src.offset, dst.offset, src.nbytes()));
+    m_cmd_buf.end();
+
+    m_queue.submit(vk::SubmitInfo({}, {}, m_cmd_buf));
+    m_queue.waitIdle();
+    return {};
+}
+
+Result<void> VulkanBackend::synchronize() {
+    m_queue.waitIdle();
+    return {};
+}
+
+bool VulkanBackend::supports_op(Op op) const {
+    return m_pipelines.contains(op);
+}
+
+Result<VulkanBackend::Shader> VulkanBackend::load_shader(std::span<const std::byte> spirv) {
     Shader s{};
     vk::ShaderModuleCreateInfo info({}, spirv.size(),
         reinterpret_cast<const uint32_t*>(spirv.data()));
@@ -219,29 +258,24 @@ auto VulkanDevice::load_shader(std::span<const std::byte> spirv) -> Result<Shade
     return s;
 }
 
-void VulkanDevice::unload_shader(Shader& s) {
-    if (s.module) m_device.destroyShaderModule(s.module);
-    s = {};
-}
-
-auto VulkanDevice::create_layout(uint32_t binding_count) -> Result<PipelineLayout> {
+Result<VulkanBackend::PipelineLayout> VulkanBackend::create_layout(uint32_t binding_count, uint32_t push_size) {
     PipelineLayout l{};
     std::vector<vk::DescriptorSetLayoutBinding> bindings(binding_count);
     for (uint32_t i = 0; i < binding_count; ++i)
         bindings[i] = {i, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute};
 
     l.desc_layout = m_device.createDescriptorSetLayout({{}, bindings});
-    l.layout = m_device.createPipelineLayout({{}, l.desc_layout});
+
+    if (push_size > 0) {
+        vk::PushConstantRange push_range{vk::ShaderStageFlagBits::eCompute, 0, push_size};
+        l.layout = m_device.createPipelineLayout({{}, 1, &l.desc_layout, 1, &push_range});
+    } else {
+        l.layout = m_device.createPipelineLayout({{}, 1, &l.desc_layout, 0, nullptr});
+    }
     return l;
 }
 
-void VulkanDevice::destroy_layout(PipelineLayout& l) {
-    if (l.layout) m_device.destroyPipelineLayout(l.layout);
-    if (l.desc_layout) m_device.destroyDescriptorSetLayout(l.desc_layout);
-    l = {};
-}
-
-auto VulkanDevice::create_pipeline(const Shader& s, const PipelineLayout& l) -> Result<Pipeline> {
+Result<VulkanBackend::Pipeline> VulkanBackend::create_pipeline(const Shader& s, const PipelineLayout& l) {
     Pipeline p{};
     vk::PipelineShaderStageCreateInfo stage({}, vk::ShaderStageFlagBits::eCompute, s.module, "main");
     auto result = m_device.createComputePipeline(nullptr, {{}, stage, l.layout});
@@ -251,57 +285,177 @@ auto VulkanDevice::create_pipeline(const Shader& s, const PipelineLayout& l) -> 
     return p;
 }
 
-void VulkanDevice::destroy_pipeline(Pipeline& p) {
-    if (p.handle) m_device.destroyPipeline(p.handle);
-    p = {};
-}
-
-auto VulkanDevice::create_desc_pool(const PipelineLayout& l, uint32_t max_sets) -> Result<DescriptorPool> {
-    (void)l;
-    DescriptorPool dp{};
-    vk::DescriptorPoolSize size(vk::DescriptorType::eStorageBuffer, 8 * max_sets);
-    dp.pool = m_device.createDescriptorPool(
-        {vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet, max_sets, size});
-    return dp;
-}
-
-void VulkanDevice::destroy_desc_pool(DescriptorPool& p) {
-    if (p.pool) m_device.destroyDescriptorPool(p.pool);
-    p = {};
-}
-
-auto VulkanDevice::alloc_desc_set(DescriptorPool& pool, const PipelineLayout& l) -> Result<DescriptorSet> {
+Result<VulkanBackend::DescriptorSet> VulkanBackend::alloc_desc_set(const PipelineLayout& l) {
     DescriptorSet ds{};
-    auto sets = m_device.allocateDescriptorSets({pool.pool, l.desc_layout});
+    auto sets = m_device.allocateDescriptorSets({m_desc_pool.pool, l.desc_layout});
     ds.set = sets[0];
     return ds;
 }
 
-void VulkanDevice::update_desc_set(DescriptorSet& ds, std::span<Buffer*> buffers) {
+void VulkanBackend::update_desc_set(DescriptorSet& ds, std::span<VulkanBuffer*> buffers) {
     std::vector<vk::DescriptorBufferInfo> infos;
     std::vector<vk::WriteDescriptorSet> writes;
     for (size_t i = 0; i < buffers.size(); ++i)
-        infos.push_back({buffers[i]->handle, 0, buffers[i]->size});
+        infos.push_back({buffers[i]->handle, 0, buffers[i]->m_size});
     for (size_t i = 0; i < buffers.size(); ++i)
         writes.push_back({ds.set, static_cast<uint32_t>(i), 0,
             vk::DescriptorType::eStorageBuffer, {}, infos[i]});
     m_device.updateDescriptorSets(writes, {});
 }
 
-auto VulkanDevice::dispatch(Pipeline& p, const PipelineLayout& l, DescriptorSet& ds,
-                            uint32_t gx, uint32_t gy, uint32_t gz) -> Result<void> {
+void VulkanBackend::init_pipelines() {
+    vk::DescriptorPoolSize pool_size(vk::DescriptorType::eStorageBuffer, 64);
+    m_desc_pool.pool = m_device.createDescriptorPool(
+        {vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet, 32, pool_size});
+
+    struct ShaderDef { Op op; const char* path; uint32_t bindings; uint32_t push_size; };
+    ShaderDef shaders[] = {
+        {Op::Add, "shaders/add.spv", 3, 0},
+        {Op::Mul, "shaders/mul.spv", 3, 0},
+        {Op::MatVec, "shaders/mat_vec.spv", 3, 8},
+        {Op::RmsNorm, "shaders/rms_norm.spv", 3, 8},
+        {Op::Rope, "shaders/rope.spv", 2, 16},
+        {Op::Silu, "shaders/silu.spv", 2, 0},
+        {Op::Softmax, "shaders/softmax.spv", 2, 4},
+        {Op::DequantQ4_0, "shaders/dequant_q4_0.spv", 2, 4},
+    };
+
+    for (auto& def : shaders) {
+        auto spirv = read_file(def.path);
+        if (spirv.empty()) continue;
+
+        auto shader = load_shader(spirv);
+        if (!shader) continue;
+
+        auto layout = create_layout(def.bindings, def.push_size);
+        if (!layout) {
+            m_device.destroyShaderModule(shader->module);
+            continue;
+        }
+
+        auto pipeline = create_pipeline(*shader, *layout);
+        m_device.destroyShaderModule(shader->module);
+        if (!pipeline) {
+            m_device.destroyPipelineLayout(layout->layout);
+            m_device.destroyDescriptorSetLayout(layout->desc_layout);
+            continue;
+        }
+
+        m_layouts[def.op] = *layout;
+        m_pipelines[def.op] = *pipeline;
+    }
+}
+
+Result<void> VulkanBackend::dispatch(Op op, std::span<VulkanBuffer*> buffers, uint32_t gx, uint32_t gy, uint32_t gz,
+                                     const void* push_data, size_t push_size) {
+    auto pit = m_pipelines.find(op);
+    auto lit = m_layouts.find(op);
+    if (pit == m_pipelines.end() || lit == m_layouts.end())
+        return err("Op not supported");
+
+    auto ds = alloc_desc_set(lit->second);
+    if (!ds) return std::unexpected(ds.error());
+
+    update_desc_set(*ds, buffers);
+
     m_cmd_buf.begin({vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
-    m_cmd_buf.bindPipeline(vk::PipelineBindPoint::eCompute, p.handle);
-    m_cmd_buf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, l.layout, 0, ds.set, {});
+    m_cmd_buf.bindPipeline(vk::PipelineBindPoint::eCompute, pit->second.handle);
+    m_cmd_buf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, lit->second.layout, 0, ds->set, {});
+    if (push_data && push_size > 0)
+        m_cmd_buf.pushConstants(lit->second.layout, vk::ShaderStageFlagBits::eCompute, 0, uint32_t(push_size), push_data);
     m_cmd_buf.dispatch(gx, gy, gz);
     m_cmd_buf.end();
+
     m_queue.submit(vk::SubmitInfo({}, {}, m_cmd_buf));
-    return {};
-}
-
-auto VulkanDevice::sync() -> Result<void> {
     m_queue.waitIdle();
+
+    m_device.freeDescriptorSets(m_desc_pool.pool, ds->set);
     return {};
 }
 
-} // namespace gpu
+// Op implementations
+
+Result<void> VulkanBackend::mat_vec(Tensor& out, const Tensor& mat, const Tensor& vec) {
+    auto* out_buf = static_cast<VulkanBuffer*>(out.buffer);
+    auto* mat_buf = static_cast<VulkanBuffer*>(mat.buffer);
+    auto* vec_buf = static_cast<VulkanBuffer*>(vec.buffer);
+    std::array<VulkanBuffer*, 3> bufs = {mat_buf, vec_buf, out_buf};
+
+    struct { uint32_t rows, cols; } push = {uint32_t(mat.ne[1]), uint32_t(mat.ne[0])};
+    uint32_t gx = (push.rows + 63) / 64;
+    return dispatch(Op::MatVec, bufs, gx, 1, 1, &push, sizeof(push));
+}
+
+Result<void> VulkanBackend::add(Tensor& out, const Tensor& a, const Tensor& b) {
+    auto* out_buf = static_cast<VulkanBuffer*>(out.buffer);
+    auto* a_buf = static_cast<VulkanBuffer*>(a.buffer);
+    auto* b_buf = static_cast<VulkanBuffer*>(b.buffer);
+    std::array<VulkanBuffer*, 3> bufs = {a_buf, b_buf, out_buf};
+
+    uint32_t n = uint32_t(a.nelements());
+    uint32_t gx = (n + 63) / 64;  // shader uses 64 threads per workgroup
+    return dispatch(Op::Add, bufs, gx);
+}
+
+Result<void> VulkanBackend::mul(Tensor& out, const Tensor& a, const Tensor& b) {
+    auto* out_buf = static_cast<VulkanBuffer*>(out.buffer);
+    auto* a_buf = static_cast<VulkanBuffer*>(a.buffer);
+    auto* b_buf = static_cast<VulkanBuffer*>(b.buffer);
+    std::array<VulkanBuffer*, 3> bufs = {a_buf, b_buf, out_buf};
+
+    uint32_t n = uint32_t(a.nelements());
+    uint32_t gx = (n + 63) / 64;
+    return dispatch(Op::Mul, bufs, gx);
+}
+
+Result<void> VulkanBackend::rms_norm(Tensor& out, const Tensor& x, const Tensor& weight, float eps) {
+    auto* out_buf = static_cast<VulkanBuffer*>(out.buffer);
+    auto* x_buf = static_cast<VulkanBuffer*>(x.buffer);
+    auto* w_buf = static_cast<VulkanBuffer*>(weight.buffer);
+    std::array<VulkanBuffer*, 3> bufs = {x_buf, w_buf, out_buf};
+
+    struct { uint32_t n; float eps; } push = {uint32_t(x.nelements()), eps};
+    return dispatch(Op::RmsNorm, bufs, 1, 1, 1, &push, sizeof(push));
+}
+
+Result<void> VulkanBackend::rope(Tensor& out, const Tensor& x, int pos, float theta) {
+    auto* out_buf = static_cast<VulkanBuffer*>(out.buffer);
+    auto* x_buf = static_cast<VulkanBuffer*>(x.buffer);
+    std::array<VulkanBuffer*, 2> bufs = {x_buf, out_buf};
+
+    struct { uint32_t dim; uint32_t pos; float theta; uint32_t pad; } push =
+        {uint32_t(x.ne[0]), uint32_t(pos), theta, 0};
+    uint32_t gx = (uint32_t(x.ne[0]) / 2 + 63) / 64;
+    return dispatch(Op::Rope, bufs, gx, 1, 1, &push, sizeof(push));
+}
+
+Result<void> VulkanBackend::silu(Tensor& out, const Tensor& x) {
+    auto* out_buf = static_cast<VulkanBuffer*>(out.buffer);
+    auto* x_buf = static_cast<VulkanBuffer*>(x.buffer);
+    std::array<VulkanBuffer*, 2> bufs = {x_buf, out_buf};
+
+    uint32_t n = uint32_t(x.nelements());
+    uint32_t gx = (n + 63) / 64;
+    return dispatch(Op::Silu, bufs, gx);
+}
+
+Result<void> VulkanBackend::softmax(Tensor& out, const Tensor& x) {
+    auto* out_buf = static_cast<VulkanBuffer*>(out.buffer);
+    auto* x_buf = static_cast<VulkanBuffer*>(x.buffer);
+    std::array<VulkanBuffer*, 2> bufs = {x_buf, out_buf};
+
+    uint32_t n = uint32_t(x.nelements());
+    return dispatch(Op::Softmax, bufs, 1, 1, 1, &n, sizeof(n));
+}
+
+Result<void> VulkanBackend::dequant_q4_0(Tensor& out, const Tensor& x) {
+    auto* out_buf = static_cast<VulkanBuffer*>(out.buffer);
+    auto* x_buf = static_cast<VulkanBuffer*>(x.buffer);
+    std::array<VulkanBuffer*, 2> bufs = {x_buf, out_buf};
+
+    uint32_t n_blocks = uint32_t(x.nelements() / 32);
+    uint32_t gx = (n_blocks + 63) / 64;
+    return dispatch(Op::DequantQ4_0, bufs, gx, 1, 1, &n_blocks, sizeof(n_blocks));
+}
+
+} // namespace tl
