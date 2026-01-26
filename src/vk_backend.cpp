@@ -390,6 +390,7 @@ void VulkanBackend::init_pipelines() {
         {Op::Rope, "shaders/rope.spv", 2, 16},
         {Op::Silu, "shaders/silu.spv", 2, 0},
         {Op::Softmax, "shaders/softmax.spv", 2, 4},
+        {Op::TempSoftmax, "shaders/temp_softmax.spv", 2, 8},
         {Op::DequantQ4_0, "shaders/dequant_q4_0.spv", 2, 4},
         {Op::GetRows, "shaders/get_rows.spv", 2, 8},
         {Op::CopyRow, "shaders/copy_row.spv", 2, 8},
@@ -519,7 +520,8 @@ Result<void> VulkanBackend::rope(Tensor& out, const Tensor& x, int pos, int head
 
     struct { uint32_t dim; uint32_t head_dim; uint32_t pos; float theta; } push =
         {uint32_t(x.ne[0]), uint32_t(head_dim), uint32_t(pos), theta};
-    uint32_t gx = (uint32_t(x.ne[0]) + 63) / 64;
+    uint32_t n_pairs = uint32_t(x.ne[0]) / 2;
+    uint32_t gx = (n_pairs + 63) / 64;
     return dispatch(Op::Rope, bufs, gx, 1, 1, &push, sizeof(push));
 }
 
@@ -540,6 +542,15 @@ Result<void> VulkanBackend::softmax(Tensor& out, const Tensor& x) {
 
     uint32_t n = uint32_t(x.nelements());
     return dispatch(Op::Softmax, bufs, 1, 1, 1, &n, sizeof(n));
+}
+
+Result<void> VulkanBackend::temp_softmax(Tensor& out, const Tensor& x, float temperature) {
+    auto* out_buf = static_cast<VulkanBuffer*>(out.buffer);
+    auto* x_buf = static_cast<VulkanBuffer*>(x.buffer);
+    std::array<VulkanBuffer*, 2> bufs = {x_buf, out_buf};
+
+    struct { uint32_t n; float temperature; } push = {uint32_t(x.nelements()), temperature};
+    return dispatch(Op::TempSoftmax, bufs, 1, 1, 1, &push, sizeof(push));
 }
 
 Result<void> VulkanBackend::dequant_q4_0(Tensor& out, const Tensor& x) {

@@ -13,7 +13,7 @@ if(NOT SLANGC)
 endif()
 
 set(SHADER_SOURCES
-    add mul silu rms_norm softmax mat_vec mat_vec_q4_0 mat_vec_q6_k rope dequant_q4_0
+    add mul silu rms_norm softmax temp_softmax mat_vec mat_vec_q4_0 mat_vec_q6_k rope dequant_q4_0
     get_rows copy_row attn_score attn_output argmax
 )
 

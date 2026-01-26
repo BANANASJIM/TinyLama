@@ -1,6 +1,8 @@
 #include "llama.hpp"
+#include <algorithm>
 #include <cstring>
 #include <print>
+#include <random>
 
 namespace tl {
 
@@ -184,6 +186,9 @@ Result<LlamaModel> LlamaModel::load(const gguf::GGUFFile& f, VulkanBackend& be) 
     if (auto t = m.alloc_tensor(TensorType::F32, {static_cast<int64_t>(cfg->vocab_size)})) m.logits = *t;
     else return std::unexpected(t.error());
 
+    if (auto t = m.alloc_tensor(TensorType::F32, {static_cast<int64_t>(cfg->vocab_size)})) m.probs = *t;
+    else return std::unexpected(t.error());
+
     auto tok_buf = m.backend->alloc_buffer(sizeof(uint32_t), false);
     if (!tok_buf) return err("Failed to alloc next_tok buffer");
     m.buffers.push_back(*tok_buf);
@@ -259,9 +264,70 @@ Result<void> LlamaModel::forward(int token, int pos) {
     return {};
 }
 
-Result<std::vector<int>> LlamaModel::generate(const std::vector<int>& prompt, int max_tokens, int eos_id) {
+Result<std::vector<int>> LlamaModel::generate(const std::vector<int>& prompt, int max_tokens, int eos_id,
+                                              const SamplingParams& params) {
     std::vector<int> result;
+    std::vector<int> history = prompt;
+    std::random_device rd;
+    std::mt19937 rng(rd());
 
+    auto sample_token = [&]() -> int {
+        auto n = static_cast<size_t>(config.vocab_size);
+
+        // Download logits to CPU
+        std::vector<float> logits_data(n);
+        auto* logits_buf = static_cast<VulkanBuffer*>(logits.buffer);
+        if (auto r = backend->download(*logits_buf, logits_data.data(), n * sizeof(float)); !r)
+            return -1;
+
+        // Apply repetition penalty on logits (before softmax)
+        for (int tok : history) {
+            if (tok >= 0 && static_cast<size_t>(tok) < n) {
+                auto idx = static_cast<size_t>(tok);
+                if (logits_data[idx] > 0)
+                    logits_data[idx] /= params.rep_penalty;
+                else
+                    logits_data[idx] *= params.rep_penalty;
+            }
+        }
+
+        // Temperature scaling + softmax on CPU
+        float max_logit = *std::max_element(logits_data.begin(), logits_data.end());
+        float sum_exp = 0.0f;
+        for (size_t i = 0; i < n; ++i) {
+            logits_data[i] = std::exp((logits_data[i] - max_logit) / params.temperature);
+            sum_exp += logits_data[i];
+        }
+        for (size_t i = 0; i < n; ++i)
+            logits_data[i] /= sum_exp;
+
+        // Top-K filtering
+        std::vector<std::pair<float, int>> candidates(n);
+        for (size_t i = 0; i < n; ++i)
+            candidates[i] = {logits_data[i], static_cast<int>(i)};
+
+        size_t top_k_count = params.top_k > 0 ? std::min(static_cast<size_t>(params.top_k), n) : n;
+        std::partial_sort(candidates.begin(), candidates.begin() + static_cast<ptrdiff_t>(top_k_count),
+                          candidates.end(), [](auto& a, auto& b) { return a.first > b.first; });
+        candidates.resize(top_k_count);
+
+        // Renormalize
+        float sum = 0.0f;
+        for (auto& [p, _] : candidates) sum += p;
+        for (auto& [p, _] : candidates) p /= sum;
+
+        // Sample
+        std::uniform_real_distribution<float> dist(0.0f, 1.0f);
+        float rand_val = dist(rng);
+        float cumsum = 0.0f;
+        for (auto& [p, id] : candidates) {
+            cumsum += p;
+            if (rand_val <= cumsum) return id;
+        }
+        return candidates.back().second;
+    };
+
+    // Prefill: process prompt
     for (size_t i = 0; i < prompt.size(); ++i) {
         if (auto r = forward(prompt[i], static_cast<int>(i)); !r)
             return std::unexpected(r.error());
@@ -269,29 +335,21 @@ Result<std::vector<int>> LlamaModel::generate(const std::vector<int>& prompt, in
             return std::unexpected(r.error());
     }
 
-    if (auto r = backend->argmax(next_tok, logits); !r)
-        return std::unexpected(r.error());
-    if (auto r = backend->synchronize(); !r)
-        return std::unexpected(r.error());
-
-    auto* tok_buf = static_cast<VulkanBuffer*>(next_tok.buffer);
-    int token = *static_cast<int*>(tok_buf->data());
+    int token = sample_token();
+    if (token < 0) return err("Sampling failed");
     int pos = static_cast<int>(prompt.size());
 
     while (static_cast<int>(result.size()) < max_tokens && token != eos_id) {
         result.push_back(token);
+        history.push_back(token);
 
         if (auto r = forward(token, pos++); !r)
             return std::unexpected(r.error());
         if (auto r = backend->synchronize(); !r)
             return std::unexpected(r.error());
 
-        if (auto r = backend->argmax(next_tok, logits); !r)
-            return std::unexpected(r.error());
-        if (auto r = backend->synchronize(); !r)
-            return std::unexpected(r.error());
-
-        token = *static_cast<int*>(tok_buf->data());
+        token = sample_token();
+        if (token < 0) return err("Sampling failed");
     }
 
     return result;

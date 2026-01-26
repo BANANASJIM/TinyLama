@@ -6,6 +6,12 @@
 
 namespace tl {
 
+struct SamplingParams {
+    float temperature = 0.7f;
+    int top_k = 40;
+    float rep_penalty = 1.1f;
+};
+
 struct LlamaConfig {
     uint32_t dim = 0;
     uint32_t hidden_dim = 0;
@@ -47,6 +53,7 @@ struct LlamaModel {
     Tensor att;
     Tensor hb, hb2;
     Tensor logits;
+    Tensor probs;
     Tensor next_tok;
 
     std::vector<VulkanBuffer*> buffers;
@@ -58,7 +65,8 @@ struct LlamaModel {
     LlamaModel& operator=(LlamaModel&&) = default;
 
     Result<void> forward(int token, int pos);
-    Result<std::vector<int>> generate(const std::vector<int>& prompt, int max_tokens, int eos_id);
+    Result<std::vector<int>> generate(const std::vector<int>& prompt, int max_tokens, int eos_id,
+                                      const SamplingParams& params = {});
 
 private:
     Result<Tensor> load_tensor(const gguf::GGUFFile& f, const char* name);

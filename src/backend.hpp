@@ -16,6 +16,7 @@ enum class Op {
     Rope,
     Silu,
     Softmax,
+    TempSoftmax,
     DequantQ4_0,
     GetRows,
     CopyRow,
@@ -45,6 +46,7 @@ struct Backend {
     virtual Result<void> rope(Tensor& out, const Tensor& x, int pos, int head_dim, float theta) = 0;
     virtual Result<void> silu(Tensor& out, const Tensor& x) = 0;
     virtual Result<void> softmax(Tensor& out, const Tensor& x) = 0;
+    virtual Result<void> temp_softmax(Tensor& out, const Tensor& x, float temperature) = 0;
     virtual Result<void> dequant_q4_0(Tensor& out, const Tensor& x) = 0;
 
     // Inference ops

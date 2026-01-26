@@ -58,6 +58,7 @@ struct VulkanBackend : Backend {
     Result<void> rope(Tensor& out, const Tensor& x, int pos, int head_dim, float theta) override;
     Result<void> silu(Tensor& out, const Tensor& x) override;
     Result<void> softmax(Tensor& out, const Tensor& x) override;
+    Result<void> temp_softmax(Tensor& out, const Tensor& x, float temperature) override;
     Result<void> dequant_q4_0(Tensor& out, const Tensor& x) override;
 
     Result<void> get_rows(Tensor& out, const Tensor& embd, int row) override;
