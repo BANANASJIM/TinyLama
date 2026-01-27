@@ -3,16 +3,32 @@
 #include "tokenizer.hpp"
 #include "vk_backend.hpp"
 
+#include <cstdlib>
+#include <cstring>
 #include <print>
 
 int main(int argc, char* argv[]) {
     if (argc < 2) {
-        std::println("Usage: {} <model.gguf>", argv[0]);
+        std::println("Usage: {} <model.gguf> [prompt] [--split N]", argv[0]);
+        std::println("  --split N: Split layers at N (layers 0..N-1 on GPU0, N..end on GPU1)");
         return 1;
     }
 
+    // Parse arguments
+    const char* model_path = argv[1];
+    std::string prompt;
+    uint32_t split_layer = 0;
+
+    for (int i = 2; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--split") == 0 && i + 1 < argc) {
+            split_layer = static_cast<uint32_t>(std::atoi(argv[++i]));
+        } else if (argv[i][0] != '-') {
+            prompt = argv[i];
+        }
+    }
+
     std::println("[1] Opening GGUF file...");
-    auto result = gguf::GGUFFile::open(argv[1]);
+    auto result = gguf::GGUFFile::open(model_path);
     if (!result) {
         std::println("Error: {}", result.error());
         return 1;
@@ -37,16 +53,30 @@ int main(int argc, char* argv[]) {
     std::println("Tokenizer: vocab_size={}, bos={}, eos={}",
                  tok->vocab_size(), tok->bos_id(), tok->eos_id());
 
-    std::println("[4] Creating Vulkan backend...");
+    std::println("[4] Creating Vulkan backend(s)...");
     auto backend = tl::VulkanBackend::create(0);
     if (!backend) {
-        std::println("Failed to create Vulkan backend: {}", backend.error());
+        std::println("Failed to create Vulkan backend 0: {}", backend.error());
         return 1;
     }
-    std::println("[5] Backend created: {}", backend->name());
+
+    std::optional<tl::VulkanBackend> backend2;
+    if (split_layer > 0) {
+        auto b2 = tl::VulkanBackend::create(1);
+        if (!b2) {
+            std::println("Failed to create Vulkan backend 1: {}", b2.error());
+            return 1;
+        }
+        backend2 = std::move(*b2);
+        std::println("[5] Backends created: GPU0={}, GPU1={} (split at layer {})",
+                     backend->name(), backend2->name(), split_layer);
+    } else {
+        std::println("[5] Backend created: {}", backend->name());
+    }
 
     std::println("[6] Loading model...");
-    auto model = tl::LlamaModel::load(*result, *backend);
+    auto model = tl::LlamaModel::load(*result, *backend,
+                                       backend2 ? &*backend2 : nullptr, split_layer);
     if (!model) {
         std::println("Failed to load model: {}", model.error());
         return 1;
@@ -65,7 +95,6 @@ int main(int argc, char* argv[]) {
                  L0.wq.ne[0], L0.wq.ne[1], L0.wk.ne[0], L0.wk.ne[1],
                  L0.wv.ne[0], L0.wv.ne[1], L0.wo.ne[0], L0.wo.ne[1]);
 
-    std::string prompt = argc > 2 ? argv[2] : "";
     auto prompt_ids = tok->encode(prompt);
     std::print("[8] Prompt: \"{}\" -> tokens: [", prompt);
     for (size_t i = 0; i < prompt_ids.size(); ++i)
