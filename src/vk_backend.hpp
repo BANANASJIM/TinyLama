@@ -51,23 +51,9 @@ struct VulkanBackend : Backend {
     Result<void> synchronize() override;
     bool supports_op(Op op) const override;
 
-    Result<void> mat_vec(Tensor& out, const Tensor& mat, const Tensor& vec) override;
-    Result<void> add(Tensor& out, const Tensor& a, const Tensor& b) override;
-    Result<void> mul(Tensor& out, const Tensor& a, const Tensor& b) override;
-    Result<void> rms_norm(Tensor& out, const Tensor& x, const Tensor& weight, float eps) override;
-    Result<void> rope(Tensor& out, const Tensor& x, int pos, int head_dim, float theta) override;
-    Result<void> silu(Tensor& out, const Tensor& x) override;
-    Result<void> softmax(Tensor& out, const Tensor& x) override;
-    Result<void> temp_softmax(Tensor& out, const Tensor& x, float temperature) override;
-    Result<void> dequant_q4_0(Tensor& out, const Tensor& x) override;
-
-    Result<void> get_rows(Tensor& out, const Tensor& embd, int row) override;
-    Result<void> copy_row(Tensor& dst, const Tensor& src, int pos) override;
-    Result<void> attn_score(Tensor& scores, const Tensor& q, const Tensor& k_cache,
-                            int head, int kv_head, int head_dim, int seq_len) override;
-    Result<void> attn_output(Tensor& out, const Tensor& att, const Tensor& v_cache,
-                             int head, int kv_head, int head_dim, int seq_len) override;
-    Result<void> argmax(Tensor& out, const Tensor& x) override;
+    Result<void> dispatch(Op op, std::span<Buffer*> buffers,
+                          uint32_t gx, uint32_t gy = 1, uint32_t gz = 1,
+                          const void* push_data = nullptr, size_t push_size = 0) override;
 
     ~VulkanBackend();
     VulkanBackend(VulkanBackend&&) noexcept;
@@ -110,8 +96,6 @@ private:
     Result<Pipeline> create_pipeline(const Shader& s, const PipelineLayout& l);
     Result<DescriptorSet> alloc_desc_set(const PipelineLayout& l);
     void update_desc_set(DescriptorSet& ds, std::span<VulkanBuffer*> buffers);
-    Result<void> dispatch(Op op, std::span<VulkanBuffer*> buffers, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1,
-                          const void* push_data = nullptr, size_t push_size = 0);
 };
 
 } // namespace tl

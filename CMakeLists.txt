@@ -7,6 +7,11 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 find_package(Vulkan REQUIRED)
 
+option(TL_USE_CUDA "Enable CUDA backend" OFF)
+if(TL_USE_CUDA)
+    find_package(CUDAToolkit REQUIRED)
+endif()
+
 find_program(SLANGC slangc HINTS ENV PATH)
 if(NOT SLANGC)
     message(WARNING "slangc not found, shaders must be pre-compiled")
@@ -33,10 +38,27 @@ endforeach()
 
 add_custom_target(shaders DEPENDS ${SHADER_OUTPUTS})
 
-add_executable(tinylama src/main.cpp src/vk_backend.cpp src/model/llama.cpp)
+set(TINYLAMA_SOURCES
+    src/main.cpp
+    src/vk_backend.cpp
+    src/ops.cpp
+    src/graph.cpp
+    src/model/llama.cpp
+)
+
+if(TL_USE_CUDA)
+    list(APPEND TINYLAMA_SOURCES src/cu_backend.cpp)
+endif()
+
+add_executable(tinylama ${TINYLAMA_SOURCES})
 add_dependencies(tinylama shaders)
 target_include_directories(tinylama PRIVATE src)
 target_link_libraries(tinylama PRIVATE Vulkan::Vulkan)
+
+if(TL_USE_CUDA)
+    target_link_libraries(tinylama PRIVATE CUDA::cuda_driver)
+    target_compile_definitions(tinylama PRIVATE TL_USE_CUDA)
+endif()
 
 target_compile_options(tinylama PRIVATE
     -Wall -Wextra -Wpedantic

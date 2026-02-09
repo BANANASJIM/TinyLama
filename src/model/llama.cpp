@@ -1,4 +1,5 @@
 #include "llama.hpp"
+#include "../ops.hpp"
 #include <algorithm>
 #include <cstring>
 #include <print>
@@ -249,7 +250,6 @@ Result<LlamaModel> LlamaModel::load(const gguf::GGUFFile& f, VulkanBackend& be,
 Result<void> LlamaModel::forward(int token, int pos) {
     auto& c = config;
 
-    // Select tensors based on GPU
     auto select = [&](uint32_t l) -> std::tuple<Backend*, Tensor&, Tensor&, Tensor&,
                                                  Tensor&, Tensor&, Tensor&, Tensor&, Tensor&, Tensor&> {
         if (backend2 && l >= split_layer)
@@ -257,11 +257,10 @@ Result<void> LlamaModel::forward(int token, int pos) {
         return {backend, x, xb, xb2, q, k, v, att, hb, hb2};
     };
 
-    if (auto r = backend->get_rows(x, tok_embd, token); !r)
+    if (auto r = ops::get_rows(*backend, x, tok_embd, token); !r)
         return std::unexpected(r.error());
 
     for (uint32_t l = 0; l < c.n_layers; ++l) {
-        // Transfer at split boundary
         if (backend2 && l == split_layer) {
             if (auto r = backend->synchronize(); !r) return std::unexpected(r.error());
             if (auto r = backend->tensor_get(x, staging.data(), 0, staging.size() * sizeof(float)); !r)
@@ -273,53 +272,52 @@ Result<void> LlamaModel::forward(int token, int pos) {
         auto [b, cur_x, cur_xb, cur_xb2, cur_q, cur_k, cur_v, cur_att, cur_hb, cur_hb2] = select(l);
         auto& layer = layers[l];
 
-        if (auto r = b->rms_norm(cur_xb, cur_x, layer.attn_norm, c.norm_eps); !r)
+        if (auto r = ops::rms_norm(*b, cur_xb, cur_x, layer.attn_norm, c.norm_eps); !r)
             return std::unexpected(r.error());
 
-        if (auto r = b->mat_vec(cur_q, layer.wq, cur_xb); !r) return std::unexpected(r.error());
-        if (auto r = b->mat_vec(cur_k, layer.wk, cur_xb); !r) return std::unexpected(r.error());
-        if (auto r = b->mat_vec(cur_v, layer.wv, cur_xb); !r) return std::unexpected(r.error());
+        if (auto r = ops::mat_vec(*b, cur_q, layer.wq, cur_xb); !r) return std::unexpected(r.error());
+        if (auto r = ops::mat_vec(*b, cur_k, layer.wk, cur_xb); !r) return std::unexpected(r.error());
+        if (auto r = ops::mat_vec(*b, cur_v, layer.wv, cur_xb); !r) return std::unexpected(r.error());
 
         int hd = static_cast<int>(c.head_dim());
-        if (auto r = b->rope(cur_q, cur_q, pos, hd, c.rope_theta); !r) return std::unexpected(r.error());
-        if (auto r = b->rope(cur_k, cur_k, pos, hd, c.rope_theta); !r) return std::unexpected(r.error());
+        if (auto r = ops::rope(*b, cur_q, cur_q, pos, hd, c.rope_theta); !r) return std::unexpected(r.error());
+        if (auto r = ops::rope(*b, cur_k, cur_k, pos, hd, c.rope_theta); !r) return std::unexpected(r.error());
 
-        if (auto r = b->copy_row(k_cache[l], cur_k, pos); !r) return std::unexpected(r.error());
-        if (auto r = b->copy_row(v_cache[l], cur_v, pos); !r) return std::unexpected(r.error());
+        if (auto r = ops::copy_row(*b, k_cache[l], cur_k, pos); !r) return std::unexpected(r.error());
+        if (auto r = ops::copy_row(*b, v_cache[l], cur_v, pos); !r) return std::unexpected(r.error());
 
         int seq_len = pos + 1;
         for (uint32_t h = 0; h < c.n_heads; ++h) {
             int kv_h = static_cast<int>(h * c.n_kv_heads / c.n_heads);
             int head_dim = static_cast<int>(c.head_dim());
 
-            if (auto r = b->attn_score(cur_att, cur_q, k_cache[l], static_cast<int>(h), kv_h, head_dim, seq_len); !r)
+            if (auto r = ops::attn_score(*b, cur_att, cur_q, k_cache[l], static_cast<int>(h), kv_h, head_dim, seq_len); !r)
                 return std::unexpected(r.error());
 
             Tensor att_slice = cur_att;
             att_slice.ne[0] = seq_len;
-            if (auto r = b->softmax(att_slice, att_slice); !r)
+            if (auto r = ops::softmax(*b, att_slice, att_slice); !r)
                 return std::unexpected(r.error());
 
-            if (auto r = b->attn_output(cur_xb, att_slice, v_cache[l], static_cast<int>(h), kv_h, head_dim, seq_len); !r)
+            if (auto r = ops::attn_output(*b, cur_xb, att_slice, v_cache[l], static_cast<int>(h), kv_h, head_dim, seq_len); !r)
                 return std::unexpected(r.error());
         }
 
-        if (auto r = b->mat_vec(cur_xb2, layer.wo, cur_xb); !r) return std::unexpected(r.error());
-        if (auto r = b->add(cur_x, cur_x, cur_xb2); !r) return std::unexpected(r.error());
+        if (auto r = ops::mat_vec(*b, cur_xb2, layer.wo, cur_xb); !r) return std::unexpected(r.error());
+        if (auto r = ops::add(*b, cur_x, cur_x, cur_xb2); !r) return std::unexpected(r.error());
 
-        if (auto r = b->rms_norm(cur_xb, cur_x, layer.ffn_norm, c.norm_eps); !r)
+        if (auto r = ops::rms_norm(*b, cur_xb, cur_x, layer.ffn_norm, c.norm_eps); !r)
             return std::unexpected(r.error());
 
-        if (auto r = b->mat_vec(cur_hb, layer.w1, cur_xb); !r) return std::unexpected(r.error());
-        if (auto r = b->mat_vec(cur_hb2, layer.w3, cur_xb); !r) return std::unexpected(r.error());
-        if (auto r = b->silu(cur_hb, cur_hb); !r) return std::unexpected(r.error());
-        if (auto r = b->mul(cur_hb, cur_hb, cur_hb2); !r) return std::unexpected(r.error());
-        if (auto r = b->mat_vec(cur_xb, layer.w2, cur_hb); !r) return std::unexpected(r.error());
+        if (auto r = ops::mat_vec(*b, cur_hb, layer.w1, cur_xb); !r) return std::unexpected(r.error());
+        if (auto r = ops::mat_vec(*b, cur_hb2, layer.w3, cur_xb); !r) return std::unexpected(r.error());
+        if (auto r = ops::silu(*b, cur_hb, cur_hb); !r) return std::unexpected(r.error());
+        if (auto r = ops::mul(*b, cur_hb, cur_hb, cur_hb2); !r) return std::unexpected(r.error());
+        if (auto r = ops::mat_vec(*b, cur_xb, layer.w2, cur_hb); !r) return std::unexpected(r.error());
 
-        if (auto r = b->add(cur_x, cur_x, cur_xb); !r) return std::unexpected(r.error());
+        if (auto r = ops::add(*b, cur_x, cur_x, cur_xb); !r) return std::unexpected(r.error());
     }
 
-    // Transfer back to GPU0 if we ended on GPU1
     if (backend2 && split_layer < c.n_layers) {
         if (auto r = backend2->synchronize(); !r) return std::unexpected(r.error());
         if (auto r = backend2->tensor_get(x2, staging.data(), 0, staging.size() * sizeof(float)); !r)
@@ -328,11 +326,10 @@ Result<void> LlamaModel::forward(int token, int pos) {
             return std::unexpected(r.error());
     }
 
-    // Final norm and logits always on GPU0 (where output_norm/output live)
-    if (auto r = backend->rms_norm(x, x, output_norm, c.norm_eps); !r)
+    if (auto r = ops::rms_norm(*backend, x, x, output_norm, c.norm_eps); !r)
         return std::unexpected(r.error());
 
-    if (auto r = backend->mat_vec(logits, output, x); !r)
+    if (auto r = ops::mat_vec(*backend, logits, output, x); !r)
         return std::unexpected(r.error());
 
     return {};

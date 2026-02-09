@@ -31,6 +31,7 @@ static std::vector<std::byte> read_file(const char* path) {
     return data;
 }
 
+#ifndef NDEBUG
 static VKAPI_ATTR VkBool32 VKAPI_CALL debug_callback(
     VkDebugUtilsMessageSeverityFlagBitsEXT severity,
     VkDebugUtilsMessageTypeFlagsEXT,
@@ -39,6 +40,7 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL debug_callback(
         std::println(stderr, "[Vulkan] {}", data->pMessage);
     return VK_FALSE;
 }
+#endif
 
 Result<VulkanBackend> VulkanBackend::create(uint32_t idx) {
     VulkanBackend dev;
@@ -425,17 +427,23 @@ void VulkanBackend::init_pipelines() {
     }
 }
 
-Result<void> VulkanBackend::dispatch(Op op, std::span<VulkanBuffer*> buffers, uint32_t gx, uint32_t gy, uint32_t gz,
+Result<void> VulkanBackend::dispatch(Op op, std::span<Buffer*> buffers,
+                                     uint32_t gx, uint32_t gy, uint32_t gz,
                                      const void* push_data, size_t push_size) {
     auto pit = m_pipelines.find(op);
     auto lit = m_layouts.find(op);
     if (pit == m_pipelines.end() || lit == m_layouts.end())
         return err("Op not supported");
 
+    std::vector<VulkanBuffer*> vk_buffers;
+    vk_buffers.reserve(buffers.size());
+    for (auto* buf : buffers)
+        vk_buffers.push_back(static_cast<VulkanBuffer*>(buf));
+
     auto ds = alloc_desc_set(lit->second);
     if (!ds) return std::unexpected(ds.error());
 
-    update_desc_set(*ds, buffers);
+    update_desc_set(*ds, vk_buffers);
 
     if (!m_recording) {
         m_cmd_buf.begin({vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
@@ -454,168 +462,6 @@ Result<void> VulkanBackend::dispatch(Op op, std::span<VulkanBuffer*> buffers, ui
 
     m_pending_ds.push_back(ds->set);
     return {};
-}
-
-// Op implementations
-
-Result<void> VulkanBackend::mat_vec(Tensor& out, const Tensor& mat, const Tensor& vec) {
-    auto* out_buf = static_cast<VulkanBuffer*>(out.buffer);
-    auto* mat_buf = static_cast<VulkanBuffer*>(mat.buffer);
-    auto* vec_buf = static_cast<VulkanBuffer*>(vec.buffer);
-    std::array<VulkanBuffer*, 3> bufs = {mat_buf, vec_buf, out_buf};
-
-    struct { uint32_t rows, cols; } push = {uint32_t(mat.ne[1]), uint32_t(mat.ne[0])};
-
-    Op op;
-    uint32_t gx;
-    if (mat.type == TensorType::Q4_0) {
-        op = Op::MatVecQ4_0;
-        gx = push.rows;  // one workgroup per row
-    } else if (mat.type == TensorType::Q6_K) {
-        op = Op::MatVecQ6_K;
-        gx = push.rows;  // one workgroup per row
-    } else {
-        op = Op::MatVec;
-        gx = (push.rows + 63) / 64;
-    }
-    return dispatch(op, bufs, gx, 1, 1, &push, sizeof(push));
-}
-
-Result<void> VulkanBackend::add(Tensor& out, const Tensor& a, const Tensor& b) {
-    auto* out_buf = static_cast<VulkanBuffer*>(out.buffer);
-    auto* a_buf = static_cast<VulkanBuffer*>(a.buffer);
-    auto* b_buf = static_cast<VulkanBuffer*>(b.buffer);
-    std::array<VulkanBuffer*, 3> bufs = {a_buf, b_buf, out_buf};
-
-    uint32_t n = uint32_t(a.nelements());
-    uint32_t gx = (n + 63) / 64;  // shader uses 64 threads per workgroup
-    return dispatch(Op::Add, bufs, gx);
-}
-
-Result<void> VulkanBackend::mul(Tensor& out, const Tensor& a, const Tensor& b) {
-    auto* out_buf = static_cast<VulkanBuffer*>(out.buffer);
-    auto* a_buf = static_cast<VulkanBuffer*>(a.buffer);
-    auto* b_buf = static_cast<VulkanBuffer*>(b.buffer);
-    std::array<VulkanBuffer*, 3> bufs = {a_buf, b_buf, out_buf};
-
-    uint32_t n = uint32_t(a.nelements());
-    uint32_t gx = (n + 63) / 64;
-    return dispatch(Op::Mul, bufs, gx);
-}
-
-Result<void> VulkanBackend::rms_norm(Tensor& out, const Tensor& x, const Tensor& weight, float eps) {
-    auto* out_buf = static_cast<VulkanBuffer*>(out.buffer);
-    auto* x_buf = static_cast<VulkanBuffer*>(x.buffer);
-    auto* w_buf = static_cast<VulkanBuffer*>(weight.buffer);
-    std::array<VulkanBuffer*, 3> bufs = {x_buf, w_buf, out_buf};
-
-    struct { uint32_t n; float eps; } push = {uint32_t(x.nelements()), eps};
-    return dispatch(Op::RmsNorm, bufs, 1, 1, 1, &push, sizeof(push));
-}
-
-Result<void> VulkanBackend::rope(Tensor& out, const Tensor& x, int pos, int head_dim, float theta) {
-    auto* out_buf = static_cast<VulkanBuffer*>(out.buffer);
-    auto* x_buf = static_cast<VulkanBuffer*>(x.buffer);
-    std::array<VulkanBuffer*, 2> bufs = {x_buf, out_buf};
-
-    struct { uint32_t dim; uint32_t head_dim; uint32_t pos; float theta; } push =
-        {uint32_t(x.ne[0]), uint32_t(head_dim), uint32_t(pos), theta};
-    uint32_t n_pairs = uint32_t(x.ne[0]) / 2;
-    uint32_t gx = (n_pairs + 63) / 64;
-    return dispatch(Op::Rope, bufs, gx, 1, 1, &push, sizeof(push));
-}
-
-Result<void> VulkanBackend::silu(Tensor& out, const Tensor& x) {
-    auto* out_buf = static_cast<VulkanBuffer*>(out.buffer);
-    auto* x_buf = static_cast<VulkanBuffer*>(x.buffer);
-    std::array<VulkanBuffer*, 2> bufs = {x_buf, out_buf};
-
-    uint32_t n = uint32_t(x.nelements());
-    uint32_t gx = (n + 63) / 64;
-    return dispatch(Op::Silu, bufs, gx);
-}
-
-Result<void> VulkanBackend::softmax(Tensor& out, const Tensor& x) {
-    auto* out_buf = static_cast<VulkanBuffer*>(out.buffer);
-    auto* x_buf = static_cast<VulkanBuffer*>(x.buffer);
-    std::array<VulkanBuffer*, 2> bufs = {x_buf, out_buf};
-
-    uint32_t n = uint32_t(x.nelements());
-    return dispatch(Op::Softmax, bufs, 1, 1, 1, &n, sizeof(n));
-}
-
-Result<void> VulkanBackend::temp_softmax(Tensor& out, const Tensor& x, float temperature) {
-    auto* out_buf = static_cast<VulkanBuffer*>(out.buffer);
-    auto* x_buf = static_cast<VulkanBuffer*>(x.buffer);
-    std::array<VulkanBuffer*, 2> bufs = {x_buf, out_buf};
-
-    struct { uint32_t n; float temperature; } push = {uint32_t(x.nelements()), temperature};
-    return dispatch(Op::TempSoftmax, bufs, 1, 1, 1, &push, sizeof(push));
-}
-
-Result<void> VulkanBackend::dequant_q4_0(Tensor& out, const Tensor& x) {
-    auto* out_buf = static_cast<VulkanBuffer*>(out.buffer);
-    auto* x_buf = static_cast<VulkanBuffer*>(x.buffer);
-    std::array<VulkanBuffer*, 2> bufs = {x_buf, out_buf};
-
-    uint32_t n_blocks = uint32_t(x.nelements() / 32);
-    uint32_t gx = (n_blocks + 63) / 64;
-    return dispatch(Op::DequantQ4_0, bufs, gx, 1, 1, &n_blocks, sizeof(n_blocks));
-}
-
-Result<void> VulkanBackend::get_rows(Tensor& out, const Tensor& embd, int row) {
-    auto* out_buf = static_cast<VulkanBuffer*>(out.buffer);
-    auto* embd_buf = static_cast<VulkanBuffer*>(embd.buffer);
-    std::array<VulkanBuffer*, 2> bufs = {embd_buf, out_buf};
-
-    struct { uint32_t row, dim; } push = {uint32_t(row), uint32_t(out.ne[0])};
-    uint32_t gx = (uint32_t(out.ne[0]) + 31) / 32;
-    return dispatch(Op::GetRows, bufs, gx, 1, 1, &push, sizeof(push));
-}
-
-Result<void> VulkanBackend::copy_row(Tensor& dst, const Tensor& src, int pos) {
-    auto* dst_buf = static_cast<VulkanBuffer*>(dst.buffer);
-    auto* src_buf = static_cast<VulkanBuffer*>(src.buffer);
-    std::array<VulkanBuffer*, 2> bufs = {src_buf, dst_buf};
-
-    struct { uint32_t pos, dim; } push = {uint32_t(pos), uint32_t(src.ne[0])};
-    uint32_t gx = (uint32_t(src.ne[0]) + 63) / 64;
-    return dispatch(Op::CopyRow, bufs, gx, 1, 1, &push, sizeof(push));
-}
-
-Result<void> VulkanBackend::attn_score(Tensor& scores, const Tensor& q, const Tensor& k_cache,
-                                       int head, int kv_head, int head_dim, int seq_len) {
-    auto* scores_buf = static_cast<VulkanBuffer*>(scores.buffer);
-    auto* q_buf = static_cast<VulkanBuffer*>(q.buffer);
-    auto* k_buf = static_cast<VulkanBuffer*>(k_cache.buffer);
-    std::array<VulkanBuffer*, 3> bufs = {q_buf, k_buf, scores_buf};
-
-    struct { uint32_t head, kv_head, head_dim, seq_len, kv_dim; } push =
-        {uint32_t(head), uint32_t(kv_head), uint32_t(head_dim),
-         uint32_t(seq_len), uint32_t(k_cache.ne[1])};
-    return dispatch(Op::AttnScore, bufs, uint32_t(seq_len), 1, 1, &push, sizeof(push));
-}
-
-Result<void> VulkanBackend::attn_output(Tensor& out, const Tensor& att, const Tensor& v_cache,
-                                        int head, int kv_head, int head_dim, int seq_len) {
-    auto* out_buf = static_cast<VulkanBuffer*>(out.buffer);
-    auto* att_buf = static_cast<VulkanBuffer*>(att.buffer);
-    auto* v_buf = static_cast<VulkanBuffer*>(v_cache.buffer);
-    std::array<VulkanBuffer*, 3> bufs = {att_buf, v_buf, out_buf};
-
-    struct { uint32_t head, kv_head, head_dim, seq_len, kv_dim; } push =
-        {uint32_t(head), uint32_t(kv_head), uint32_t(head_dim),
-         uint32_t(seq_len), uint32_t(v_cache.ne[1])};
-    return dispatch(Op::AttnOutput, bufs, uint32_t(head_dim), 1, 1, &push, sizeof(push));
-}
-
-Result<void> VulkanBackend::argmax(Tensor& out, const Tensor& x) {
-    auto* out_buf = static_cast<VulkanBuffer*>(out.buffer);
-    auto* x_buf = static_cast<VulkanBuffer*>(x.buffer);
-    std::array<VulkanBuffer*, 2> bufs = {x_buf, out_buf};
-
-    uint32_t n = uint32_t(x.nelements());
-    return dispatch(Op::Argmax, bufs, 1, 1, 1, &n, sizeof(n));
 }
 
 } // namespace tl

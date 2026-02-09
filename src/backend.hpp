@@ -3,6 +3,7 @@
 #include "buffer.hpp"
 #include "tensor.hpp"
 #include <cstddef>
+#include <span>
 
 namespace tl {
 
@@ -38,25 +39,9 @@ struct Backend {
     virtual Result<void> synchronize() = 0;
     virtual bool supports_op(Op op) const = 0;
 
-    // Core ops
-    virtual Result<void> mat_vec(Tensor& out, const Tensor& mat, const Tensor& vec) = 0;
-    virtual Result<void> add(Tensor& out, const Tensor& a, const Tensor& b) = 0;
-    virtual Result<void> mul(Tensor& out, const Tensor& a, const Tensor& b) = 0;
-    virtual Result<void> rms_norm(Tensor& out, const Tensor& x, const Tensor& weight, float eps) = 0;
-    virtual Result<void> rope(Tensor& out, const Tensor& x, int pos, int head_dim, float theta) = 0;
-    virtual Result<void> silu(Tensor& out, const Tensor& x) = 0;
-    virtual Result<void> softmax(Tensor& out, const Tensor& x) = 0;
-    virtual Result<void> temp_softmax(Tensor& out, const Tensor& x, float temperature) = 0;
-    virtual Result<void> dequant_q4_0(Tensor& out, const Tensor& x) = 0;
-
-    // Inference ops
-    virtual Result<void> get_rows(Tensor& out, const Tensor& embd, int row) = 0;
-    virtual Result<void> copy_row(Tensor& dst, const Tensor& src, int pos) = 0;
-    virtual Result<void> attn_score(Tensor& scores, const Tensor& q, const Tensor& k_cache,
-                                    int head, int kv_head, int head_dim, int seq_len) = 0;
-    virtual Result<void> attn_output(Tensor& out, const Tensor& att, const Tensor& v_cache,
-                                     int head, int kv_head, int head_dim, int seq_len) = 0;
-    virtual Result<void> argmax(Tensor& out, const Tensor& x) = 0;
+    virtual Result<void> dispatch(Op op, std::span<Buffer*> buffers,
+                                  uint32_t gx, uint32_t gy = 1, uint32_t gz = 1,
+                                  const void* push_data = nullptr, size_t push_size = 0) = 0;
 };
 
 } // namespace tl
