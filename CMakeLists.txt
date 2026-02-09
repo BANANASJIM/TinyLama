@@ -38,6 +38,23 @@ endforeach()
 
 add_custom_target(shaders DEPENDS ${SHADER_OUTPUTS})
 
+# CUDA PTX compilation
+if(TL_USE_CUDA)
+    set(CUDA_SHADERS add mul silu)
+    foreach(shader ${CUDA_SHADERS})
+        set(cu_src ${CMAKE_SOURCE_DIR}/shaders/cuda/${shader}.cu)
+        set(ptx ${CMAKE_SOURCE_DIR}/shaders/${shader}.ptx)
+        add_custom_command(
+            OUTPUT ${ptx}
+            COMMAND ${CUDAToolkit_NVCC_EXECUTABLE} -ptx -arch=sm_75 -o ${ptx} ${cu_src}
+            DEPENDS ${cu_src}
+            COMMENT "Compiling ${shader}.cu to PTX"
+        )
+        list(APPEND PTX_OUTPUTS ${ptx})
+    endforeach()
+    add_custom_target(cuda_shaders DEPENDS ${PTX_OUTPUTS})
+endif()
+
 set(TINYLAMA_SOURCES
     src/main.cpp
     src/vk_backend.cpp
@@ -56,6 +73,7 @@ target_include_directories(tinylama PRIVATE src)
 target_link_libraries(tinylama PRIVATE Vulkan::Vulkan)
 
 if(TL_USE_CUDA)
+    add_dependencies(tinylama cuda_shaders)
     target_link_libraries(tinylama PRIVATE CUDA::cuda_driver)
     target_compile_definitions(tinylama PRIVATE TL_USE_CUDA)
 endif()

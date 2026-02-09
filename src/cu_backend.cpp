@@ -185,24 +185,11 @@ bool CudaBackend::supports_op(Op op) const {
 }
 
 void CudaBackend::init_modules() {
-    struct PtxDef { Op op; const char* path; };
+    struct PtxDef { Op op; const char* path; const char* func; };
     PtxDef ptx_files[] = {
-        {Op::Add, "shaders/add.ptx"},
-        {Op::Mul, "shaders/mul.ptx"},
-        {Op::MatVec, "shaders/mat_vec.ptx"},
-        {Op::MatVecQ4_0, "shaders/mat_vec_q4_0.ptx"},
-        {Op::MatVecQ6_K, "shaders/mat_vec_q6_k.ptx"},
-        {Op::RmsNorm, "shaders/rms_norm.ptx"},
-        {Op::Rope, "shaders/rope.ptx"},
-        {Op::Silu, "shaders/silu.ptx"},
-        {Op::Softmax, "shaders/softmax.ptx"},
-        {Op::TempSoftmax, "shaders/temp_softmax.ptx"},
-        {Op::DequantQ4_0, "shaders/dequant_q4_0.ptx"},
-        {Op::GetRows, "shaders/get_rows.ptx"},
-        {Op::CopyRow, "shaders/copy_row.ptx"},
-        {Op::AttnScore, "shaders/attn_score.ptx"},
-        {Op::AttnOutput, "shaders/attn_output.ptx"},
-        {Op::Argmax, "shaders/argmax.ptx"},
+        {Op::Add, "shaders/add.ptx", "kernel_add"},
+        {Op::Mul, "shaders/mul.ptx", "kernel_mul"},
+        {Op::Silu, "shaders/silu.ptx", "kernel_silu"},
     };
 
     for (auto& def : ptx_files) {
@@ -214,7 +201,7 @@ void CudaBackend::init_modules() {
         if (res != CUDA_SUCCESS) continue;
 
         CUfunction func = nullptr;
-        res = cuModuleGetFunction(&func, mod, "main");
+        res = cuModuleGetFunction(&func, mod, def.func);
         if (res != CUDA_SUCCESS) {
             cuModuleUnload(mod);
             continue;
@@ -234,38 +221,39 @@ Result<void> CudaBackend::dispatch(Op op, std::span<Buffer*> buffers,
     if (fit == m_functions.end())
         return err("Op not supported by CUDA backend");
 
-    // Collect buffer pointers
-    std::vector<CUdeviceptr> ptrs;
+    // Collect buffer pointers as float* for kernel args
+    std::vector<void*> ptrs;
     ptrs.reserve(buffers.size());
-    for (auto* buf : buffers)
-        ptrs.push_back(static_cast<CudaBuffer*>(buf)->ptr);
+    for (auto* buf : buffers) {
+        auto* cuda_buf = static_cast<CudaBuffer*>(buf);
+        ptrs.push_back(reinterpret_cast<void*>(cuda_buf->ptr));
+    }
 
-    // Build kernel arguments
-    // For Slang-generated CUDA kernels, the layout is:
-    //   void main(UniformEntryPointParams* params, UniformState* state)
-    // where params = push constants, state = buffer pointers
-    //
-    // For now, we use a simplified approach: pass buffers and params directly
-    // This will need adjustment based on actual Slang CUDA output format
-
+    // Build kernel arguments: buffer pointers followed by push constants
     std::vector<void*> args;
+    args.reserve(buffers.size() + 8);
     for (auto& ptr : ptrs)
         args.push_back(&ptr);
 
-    // If we have push constants, add them
-    // Note: This is a simplified version - real Slang CUDA needs proper struct layout
-    std::vector<char> params_copy;
+    // Add push constants as individual arguments based on Op type
+    // Each push constant field becomes a separate kernel argument
+    std::vector<uint32_t> push_u32;
+    std::vector<float> push_f32;
     if (push_data && push_size > 0) {
-        params_copy.resize(push_size);
-        std::memcpy(params_copy.data(), push_data, push_size);
-        args.push_back(params_copy.data());
+        size_t n_u32 = push_size / sizeof(uint32_t);
+        auto* data = static_cast<const uint32_t*>(push_data);
+        for (size_t i = 0; i < n_u32; ++i) {
+            push_u32.push_back(data[i]);
+        }
+        for (auto& v : push_u32)
+            args.push_back(&v);
     }
 
     CUresult res = cuLaunchKernel(
         fit->second,
-        gx, gy, gz,     // grid dim
-        64, 1, 1,       // block dim (match Vulkan workgroup size)
-        0, nullptr,     // shared mem, stream
+        gx, gy, gz,
+        64, 1, 1,
+        0, nullptr,
         args.data(), nullptr
     );
 
