@@ -40,7 +40,11 @@ add_custom_target(shaders DEPENDS ${SHADER_OUTPUTS})
 
 # CUDA PTX compilation
 if(TL_USE_CUDA)
-    set(CUDA_SHADERS add mul silu)
+    set(CUDA_SHADERS
+        add mul silu rms_norm softmax temp_softmax mat_vec rope
+        dequant_q4_0 get_rows copy_row attn_score attn_output argmax
+        mat_vec_q4_0 mat_vec_q6_k
+    )
     foreach(shader ${CUDA_SHADERS})
         set(cu_src ${CMAKE_SOURCE_DIR}/shaders/cuda/${shader}.cu)
         set(ptx ${CMAKE_SOURCE_DIR}/shaders/${shader}.ptx)

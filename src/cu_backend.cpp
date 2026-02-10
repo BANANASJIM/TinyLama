@@ -190,6 +190,19 @@ void CudaBackend::init_modules() {
         {Op::Add, "shaders/add.ptx", "kernel_add"},
         {Op::Mul, "shaders/mul.ptx", "kernel_mul"},
         {Op::Silu, "shaders/silu.ptx", "kernel_silu"},
+        {Op::RmsNorm, "shaders/rms_norm.ptx", "kernel_rms_norm"},
+        {Op::Softmax, "shaders/softmax.ptx", "kernel_softmax"},
+        {Op::TempSoftmax, "shaders/temp_softmax.ptx", "kernel_temp_softmax"},
+        {Op::MatVec, "shaders/mat_vec.ptx", "kernel_mat_vec"},
+        {Op::MatVecQ4_0, "shaders/mat_vec_q4_0.ptx", "kernel_mat_vec_q4_0"},
+        {Op::MatVecQ6_K, "shaders/mat_vec_q6_k.ptx", "kernel_mat_vec_q6_k"},
+        {Op::Rope, "shaders/rope.ptx", "kernel_rope"},
+        {Op::DequantQ4_0, "shaders/dequant_q4_0.ptx", "kernel_dequant_q4_0"},
+        {Op::GetRows, "shaders/get_rows.ptx", "kernel_get_rows"},
+        {Op::CopyRow, "shaders/copy_row.ptx", "kernel_copy_row"},
+        {Op::AttnScore, "shaders/attn_score.ptx", "kernel_attn_score"},
+        {Op::AttnOutput, "shaders/attn_output.ptx", "kernel_attn_output"},
+        {Op::Argmax, "shaders/argmax.ptx", "kernel_argmax"},
     };
 
     for (auto& def : ptx_files) {
@@ -249,10 +262,26 @@ Result<void> CudaBackend::dispatch(Op op, std::span<Buffer*> buffers,
             args.push_back(&v);
     }
 
+    // Select block size based on op
+    uint32_t block_size = 64;
+    switch (op) {
+        case Op::RmsNorm:
+        case Op::Softmax:
+        case Op::TempSoftmax:
+        case Op::MatVec:
+        case Op::MatVecQ4_0:
+        case Op::DequantQ4_0:
+        case Op::Argmax:
+            block_size = 256;
+            break;
+        default:
+            block_size = 64;
+    }
+
     CUresult res = cuLaunchKernel(
         fit->second,
         gx, gy, gz,
-        64, 1, 1,
+        block_size, 1, 1,
         0, nullptr,
         args.data(), nullptr
     );
