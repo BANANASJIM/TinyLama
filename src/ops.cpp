@@ -62,7 +62,7 @@ Result<void> mat_vec(Backend& b, Tensor& out, const Tensor& mat, const Tensor& v
         gx = push.rows;
     } else {
         op = Op::MatVec;
-        gx = (push.rows + 63) / 64;
+        gx = push.rows;
     }
     return b.dispatch(op, bufs, gx, 1, 1, &push, sizeof(push));
 }

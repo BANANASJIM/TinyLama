@@ -26,8 +26,9 @@ static std::vector<char> read_file(const char* path) {
     if (!f) return {};
     auto size = static_cast<size_t>(f.tellg());
     f.seekg(0);
-    std::vector<char> data(size);
+    std::vector<char> data(size + 1);
     f.read(data.data(), std::streamsize(size));
+    data[size] = '\0';
     return data;
 }
 
@@ -234,15 +235,15 @@ Result<void> CudaBackend::dispatch(Op op, std::span<Buffer*> buffers,
     if (fit == m_functions.end())
         return err("Op not supported by CUDA backend");
 
-    // Collect buffer pointers as float* for kernel args
-    std::vector<void*> ptrs;
+    // Collect buffer device pointers
+    std::vector<CUdeviceptr> ptrs;
     ptrs.reserve(buffers.size());
     for (auto* buf : buffers) {
         auto* cuda_buf = static_cast<CudaBuffer*>(buf);
-        ptrs.push_back(reinterpret_cast<void*>(cuda_buf->ptr));
+        ptrs.push_back(cuda_buf->ptr);
     }
 
-    // Build kernel arguments: buffer pointers followed by push constants
+    // Build kernel arguments: pointers to buffer pointers, then push constants
     std::vector<void*> args;
     args.reserve(buffers.size() + 8);
     for (auto& ptr : ptrs)
