@@ -9,9 +9,9 @@ namespace tl {
 
 LlamaModel::~LlamaModel() {
     for (auto* buf : buffers)
-        if (backend) backend->free_buffer(buf);
+        if (buf) buf->type()->free(buf);
     for (auto* buf : buffers2)
-        if (backend2) backend2->free_buffer(buf);
+        if (buf) buf->type()->free(buf);
 }
 
 Result<LlamaConfig> LlamaConfig::from_gguf(const gguf::GGUFFile& f) {
@@ -53,12 +53,13 @@ Result<LlamaConfig> LlamaConfig::from_gguf(const gguf::GGUFFile& f) {
     return c;
 }
 
-VulkanBuffer* LlamaModel::alloc_and_track(size_t size, bool device_local) {
+Buffer* LlamaModel::alloc_and_track(size_t size, bool device_local) {
     return alloc_and_track_on(size, device_local, backend);
 }
 
-VulkanBuffer* LlamaModel::alloc_and_track_on(size_t size, bool device_local, VulkanBackend* b) {
-    auto buf = b->alloc_buffer(size, device_local);
+Buffer* LlamaModel::alloc_and_track_on(size_t size, bool device_local, Backend* b) {
+    auto* bt = device_local ? b->device_buffer_type() : b->host_buffer_type();
+    auto buf = bt->alloc(size);
     if (!buf) return nullptr;
     if (b == backend)
         buffers.push_back(*buf);
@@ -71,7 +72,7 @@ Result<Tensor> LlamaModel::alloc_tensor(TensorType type, std::initializer_list<i
     return alloc_tensor_on(type, dims, backend);
 }
 
-Result<Tensor> LlamaModel::alloc_tensor_on(TensorType type, std::initializer_list<int64_t> dims, VulkanBackend* b) {
+Result<Tensor> LlamaModel::alloc_tensor_on(TensorType type, std::initializer_list<int64_t> dims, Backend* b) {
     Tensor t;
     t.type = type;
     size_t i = 0;
@@ -88,7 +89,7 @@ Result<Tensor> LlamaModel::load_tensor(const gguf::GGUFFile& f, const char* name
     return load_tensor_on(f, name, backend);
 }
 
-Result<Tensor> LlamaModel::load_tensor_on(const gguf::GGUFFile& f, const char* name, VulkanBackend* b) {
+Result<Tensor> LlamaModel::load_tensor_on(const gguf::GGUFFile& f, const char* name, Backend* b) {
     auto* info = f.get_tensor(name);
     if (!info) return err(std::string("Tensor not found: ") + name);
 
@@ -104,14 +105,14 @@ Result<Tensor> LlamaModel::load_tensor_on(const gguf::GGUFFile& f, const char* n
     t.buffer = buf;
 
     auto data = f.get_tensor_data(*info);
-    if (auto r = b->upload(*buf, data.data(), t.nbytes()); !r)
+    if (auto r = b->tensor_set(t, data.data(), 0, t.nbytes()); !r)
         return std::unexpected(r.error());
 
     return t;
 }
 
-Result<LlamaModel> LlamaModel::load(const gguf::GGUFFile& f, VulkanBackend& be,
-                                    VulkanBackend* be2, uint32_t split) {
+Result<LlamaModel> LlamaModel::load(const gguf::GGUFFile& f, Backend& be,
+                                    Backend* be2, uint32_t split) {
     auto cfg = LlamaConfig::from_gguf(f);
     if (!cfg) return std::unexpected(cfg.error());
 
@@ -212,12 +213,11 @@ Result<LlamaModel> LlamaModel::load(const gguf::GGUFFile& f, VulkanBackend& be,
     if (auto t = m.alloc_tensor(TensorType::F32, {static_cast<int64_t>(cfg->vocab_size)})) m.probs = *t;
     else return std::unexpected(t.error());
 
-    auto tok_buf = m.backend->alloc_buffer(sizeof(uint32_t), false);
+    auto* tok_buf = m.alloc_and_track(sizeof(uint32_t), false);
     if (!tok_buf) return err("Failed to alloc next_tok buffer");
-    m.buffers.push_back(*tok_buf);
     m.next_tok.type = TensorType::F32;
     m.next_tok.ne = {1, 1, 1, 1};
-    m.next_tok.buffer = *tok_buf;
+    m.next_tok.buffer = tok_buf;
     m.next_tok.compute_strides();
 
     // Allocate GPU1 intermediate tensors if split
@@ -345,10 +345,8 @@ Result<std::vector<int>> LlamaModel::generate(const std::vector<int>& prompt, in
     auto sample_token = [&]() -> int {
         auto n = static_cast<size_t>(config.vocab_size);
 
-        // Download logits from GPU0 (always where logits live)
         std::vector<float> logits_data(n);
-        auto* logits_buf = static_cast<VulkanBuffer*>(logits.buffer);
-        if (auto r = backend->download(*logits_buf, logits_data.data(), n * sizeof(float)); !r)
+        if (auto r = backend->tensor_get(logits, logits_data.data(), 0, n * sizeof(float)); !r)
             return -1;
 
         // Apply repetition penalty on logits (before softmax)

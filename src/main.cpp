@@ -2,6 +2,9 @@
 #include "model/llama.hpp"
 #include "tokenizer.hpp"
 #include "vk_backend.hpp"
+#ifdef TL_USE_CUDA
+#include "cu_backend.hpp"
+#endif
 
 #include <cstdlib>
 #include <cstring>
@@ -9,19 +12,20 @@
 
 int main(int argc, char* argv[]) {
     if (argc < 2) {
-        std::println("Usage: {} <model.gguf> [prompt] [--split N]", argv[0]);
-        std::println("  --split N: Split layers at N (layers 0..N-1 on GPU0, N..end on GPU1)");
+        std::println("Usage: {} <model.gguf> [prompt] [--split N] [--cuda]", argv[0]);
         return 1;
     }
 
-    // Parse arguments
     const char* model_path = argv[1];
     std::string prompt;
     uint32_t split_layer = 0;
+    bool use_cuda = false;
 
     for (int i = 2; i < argc; ++i) {
         if (std::strcmp(argv[i], "--split") == 0 && i + 1 < argc) {
             split_layer = static_cast<uint32_t>(std::atoi(argv[++i]));
+        } else if (std::strcmp(argv[i], "--cuda") == 0) {
+            use_cuda = true;
         } else if (argv[i][0] != '-') {
             prompt = argv[i];
         }
@@ -53,30 +57,44 @@ int main(int argc, char* argv[]) {
     std::println("Tokenizer: vocab_size={}, bos={}, eos={}",
                  tok->vocab_size(), tok->bos_id(), tok->eos_id());
 
-    std::println("[4] Creating Vulkan backend(s)...");
-    auto backend = tl::VulkanBackend::create(0);
-    if (!backend) {
-        std::println("Failed to create Vulkan backend 0: {}", backend.error());
-        return 1;
+    std::println("[4] Creating backend...");
+
+    // Use a variant to hold the concrete backend (value semantics, no heap)
+    std::optional<tl::VulkanBackend> vk_backend, vk_backend2;
+#ifdef TL_USE_CUDA
+    std::optional<tl::CudaBackend> cu_backend;
+#endif
+    tl::Backend* be = nullptr;
+    tl::Backend* be2 = nullptr;
+
+    if (use_cuda) {
+#ifdef TL_USE_CUDA
+        auto b = tl::CudaBackend::create(0);
+        if (!b) { std::println("Failed to create CUDA backend: {}", b.error()); return 1; }
+        cu_backend = std::move(*b);
+        be = &*cu_backend;
+#else
+        std::println("CUDA support not compiled (TL_USE_CUDA=OFF)"); return 1;
+#endif
+    } else {
+        auto b = tl::VulkanBackend::create(0);
+        if (!b) { std::println("Failed to create Vulkan backend: {}", b.error()); return 1; }
+        vk_backend = std::move(*b);
+        be = &*vk_backend;
+
+        if (split_layer > 0) {
+            auto b2 = tl::VulkanBackend::create(1);
+            if (!b2) { std::println("Failed to create Vulkan backend 1: {}", b2.error()); return 1; }
+            vk_backend2 = std::move(*b2);
+            be2 = &*vk_backend2;
+        }
     }
 
-    std::optional<tl::VulkanBackend> backend2;
-    if (split_layer > 0) {
-        auto b2 = tl::VulkanBackend::create(1);
-        if (!b2) {
-            std::println("Failed to create Vulkan backend 1: {}", b2.error());
-            return 1;
-        }
-        backend2 = std::move(*b2);
-        std::println("[5] Backends created: GPU0={}, GPU1={} (split at layer {})",
-                     backend->name(), backend2->name(), split_layer);
-    } else {
-        std::println("[5] Backend created: {}", backend->name());
-    }
+    std::println("[5] Backend: {}{}", be->name(),
+                 be2 ? std::string(" + ") + be2->name() : "");
 
     std::println("[6] Loading model...");
-    auto model = tl::LlamaModel::load(*result, *backend,
-                                       backend2 ? &*backend2 : nullptr, split_layer);
+    auto model = tl::LlamaModel::load(*result, *be, be2, split_layer);
     if (!model) {
         std::println("Failed to load model: {}", model.error());
         return 1;

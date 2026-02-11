@@ -1,7 +1,7 @@
 #pragma once
 
 #include "../gguf.hpp"
-#include "../vk_backend.hpp"
+#include "../backend.hpp"
 #include <vector>
 
 namespace tl {
@@ -38,11 +38,11 @@ struct LlamaLayer {
 
 struct LlamaModel {
     LlamaConfig config;
-    VulkanBackend* backend = nullptr;
-    VulkanBackend* backend2 = nullptr;
+    Backend* backend = nullptr;
+    Backend* backend2 = nullptr;
     uint32_t split_layer = 0;
 
-    VulkanBackend* backend_for(uint32_t l) {
+    Backend* backend_for(uint32_t l) {
         return (backend2 && l >= split_layer) ? backend2 : backend;
     }
 
@@ -69,11 +69,11 @@ struct LlamaModel {
     Tensor hb_2, hb2_2;
     std::vector<float> staging;
 
-    std::vector<VulkanBuffer*> buffers;
-    std::vector<VulkanBuffer*> buffers2;
+    std::vector<Buffer*> buffers;
+    std::vector<Buffer*> buffers2;
 
-    static Result<LlamaModel> load(const gguf::GGUFFile& f, VulkanBackend& backend,
-                                    VulkanBackend* backend2 = nullptr, uint32_t split_layer = 0);
+    static Result<LlamaModel> load(const gguf::GGUFFile& f, Backend& backend,
+                                    Backend* backend2 = nullptr, uint32_t split_layer = 0);
     ~LlamaModel();
     LlamaModel() = default;
     LlamaModel(LlamaModel&&) = default;
@@ -85,11 +85,11 @@ struct LlamaModel {
 
 private:
     Result<Tensor> load_tensor(const gguf::GGUFFile& f, const char* name);
-    Result<Tensor> load_tensor_on(const gguf::GGUFFile& f, const char* name, VulkanBackend* b);
+    Result<Tensor> load_tensor_on(const gguf::GGUFFile& f, const char* name, Backend* b);
     Result<Tensor> alloc_tensor(TensorType type, std::initializer_list<int64_t> dims);
-    Result<Tensor> alloc_tensor_on(TensorType type, std::initializer_list<int64_t> dims, VulkanBackend* b);
-    VulkanBuffer* alloc_and_track(size_t size, bool device_local);
-    VulkanBuffer* alloc_and_track_on(size_t size, bool device_local, VulkanBackend* b);
+    Result<Tensor> alloc_tensor_on(TensorType type, std::initializer_list<int64_t> dims, Backend* b);
+    Buffer* alloc_and_track(size_t size, bool device_local);
+    Buffer* alloc_and_track_on(size_t size, bool device_local, Backend* b);
 };
 
 } // namespace tl
